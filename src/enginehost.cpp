@@ -1,0 +1,148 @@
+#include "enginehost.h"
+
+#include "camera.h"
+#include "crashguard.h"
+#include "loopback.h"
+#include "segmenter.h"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QFile>
+#include <QStandardPaths>
+
+#include <opencv2/imgcodecs.hpp>
+
+#include <opencv2/core/utils/logger.hpp>
+
+namespace {
+
+std::unique_ptr<Engine> buildEngine(const EngineHost::Options &options, QObject *parent) {
+    cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_ERROR);
+    // One thread: at this model size more threads mostly wait on each other,
+    // and cost about twice the CPU for the same frame rate.
+    cv::setNumThreads(1);
+
+    const Settings settings = Settings::load(options.settingsPath);
+    const bool safeMode = options.forceSafeMode || CrashGuard(options.crashFile).recordStart(QDateTime::currentMSecsSinceEpoch());
+    if (safeMode)
+        qWarning() << "starting in safe mode: the camera passes through with no model";
+
+    Engine::Parts parts;
+    parts.source = std::make_unique<V4l2Camera>(settings.camera);
+    parts.sink = std::make_unique<Loopback>(settings.label, settings.output);
+    if (!safeMode) {
+        QFile model(QStringLiteral(":/model/pphumanseg.onnx"));
+        auto segmenter = std::make_unique<Segmenter>();
+        std::string error;
+        if (model.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = model.readAll();
+            if (!segmenter->load(std::vector<uchar>(bytes.begin(), bytes.end()), &error))
+                qWarning() << "the person model couldn't load:" << error.c_str();
+        }
+        parts.masker = std::move(segmenter);
+    }
+    return std::make_unique<Engine>(std::move(parts), settings, safeMode, parent);
+}
+
+}  // namespace
+
+EngineHost::Options EngineHost::defaultOptions() {
+    Options o;
+    o.settingsPath = Settings::defaultPath();
+    o.socketPath = control::socketPath();
+    o.crashFile = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + QStringLiteral("/halo/starts");
+    return o;
+}
+
+EngineHost::EngineHost(const Options &options, QObject *parent)
+    : EngineHost(options, buildEngine(options, nullptr), parent) {}
+
+EngineHost::EngineHost(const Options &options, std::unique_ptr<Engine> engine, QObject *parent)
+    : QObject(parent),
+      m_options(options),
+      m_engine(std::move(engine)),
+      m_server([this](const QJsonObject &request, quintptr client) { return handle(request, client); }) {
+    connect(&m_server, &ControlServer::clientGone, this, [this](quintptr client) {
+        // A window that closes or crashes lets go of the camera.
+        if (m_holds.remove(client))
+            m_engine->setHold(!m_holds.isEmpty());
+    });
+
+    // State changes come from three threads, sometimes several at once;
+    // they are sent to clients together, at most every 100 ms.
+    m_broadcast.setSingleShot(true);
+    m_broadcast.setInterval(100);
+    connect(&m_broadcast, &QTimer::timeout, this, [this] { m_server.broadcast(snapshot()); });
+    connect(m_engine.get(), &Engine::stateChanged, this, [this] {
+        if (!m_broadcast.isActive())
+            m_broadcast.start();
+    }, Qt::QueuedConnection);
+
+    m_healthy.setSingleShot(true);
+    m_healthy.setInterval(int(CrashGuard::healthyAfterMs));
+    connect(&m_healthy, &QTimer::timeout, this, [this] { CrashGuard(m_options.crashFile).markHealthy(); });
+}
+
+EngineHost::~EngineHost() {
+    // The server closes its clients as it is destroyed, after m_holds is
+    // gone; a "client gone" then must not reach this half-destroyed object.
+    disconnect(&m_server, nullptr, this, nullptr);
+    m_engine->stop();
+}
+
+bool EngineHost::start(QString *error) {
+    if (!m_server.listen(m_options.socketPath, error))
+        return false;
+    m_engine->start();
+    m_healthy.start();
+    return true;
+}
+
+QJsonObject EngineHost::snapshot() const {
+    return {{"ok", true}, {"settings", m_engine->settings().toJson()}, {"state", m_engine->state().toJson()}};
+}
+
+QJsonObject EngineHost::handle(const QJsonObject &request, quintptr client) {
+    const QString cmd = request.value("cmd").toString();
+    if (cmd == QLatin1String("get") || cmd == QLatin1String("subscribe"))
+        return snapshot();
+    if (cmd == QLatin1String("hold")) {
+        if (request.value("on").toBool())
+            m_holds.insert(client);
+        else
+            m_holds.remove(client);
+        m_engine->setHold(!m_holds.isEmpty());
+        return snapshot();
+    }
+    if (cmd == QLatin1String("snapshot")) {
+        // Blocks the socket for at most a second; only the CLI asks.
+        const QString path = request.value("path").toString();
+        if (path.isEmpty())
+            return {{"ok", false}, {"error", QStringLiteral("snapshot needs a path")}};
+        const cv::Mat shot = m_engine->snapshot(1000);
+        if (shot.empty())
+            return {{"ok", false}, {"error", QStringLiteral("no frame: the camera is in standby; hold it first")}};
+        if (!cv::imwrite(path.toStdString(), shot))
+            return {{"ok", false}, {"error", QStringLiteral("couldn't write %1").arg(path)}};
+        QJsonObject reply = snapshot();
+        reply.insert("path", path);
+        return reply;
+    }
+    if (cmd == QLatin1String("set")) {
+        Settings settings = m_engine->settings();
+        const QJsonValue value = request.value("value");
+        const QString text = value.isBool() ? (value.toBool() ? QStringLiteral("on") : QStringLiteral("off"))
+                             : value.isDouble() ? QString::number(value.toInt())
+                                                : value.toString();
+        const QString error = settings.set(request.value("key").toString(), text);
+        if (!error.isEmpty())
+            return {{"ok", false}, {"error", error}};
+        m_engine->setSettings(settings);
+        if (!settings.save(m_options.settingsPath))
+            qWarning() << "couldn't save the settings to" << m_options.settingsPath;
+        const QJsonObject reply = snapshot();
+        m_server.broadcast(reply);
+        return reply;
+    }
+    return {{"ok", false}, {"error", QStringLiteral("unknown command %1").arg(cmd)}};
+}

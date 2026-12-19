@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Halo
+Comment=One line on what it does
+Exec=halo %f
+Icon=halo
+Terminal=false
+Categories=Utility;
+StartupWMClass=halo

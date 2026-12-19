@@ -1,0 +1,16 @@
+[Unit]
+Description=Halo camera engine: effects and status for any app's webcam
+# Never stop restarting it: a call needs a camera. After three quick crashes
+# the engine starts itself in safe mode, which passes the camera through.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/halo engine
+Restart=always
+RestartSec=1
+# It draws text on its cards but never opens a window.
+Environment=QT_QPA_PLATFORM=offscreen
+
+[Install]
+WantedBy=default.target
