@@ -14,6 +14,8 @@
 #include "engine.h"
 #include "enginehost.h"
 #include "ladder.h"
+#include "overlay.h"
+#include "status.h"
 #include "settings.h"
 
 #include <atomic>
@@ -99,6 +101,7 @@ public:
     std::atomic<bool> throws{false};
     std::atomic<int> delayMs{0};
     std::atomic<int> runs{0};
+    std::atomic<bool> nobody{false};  // the person left the picture
     bool loaded() const override { return true; }
     cv::Mat run(const cv::Mat &) override {
         ++runs;
@@ -108,7 +111,8 @@ public:
             throw std::runtime_error("fake model failure");
         // The person is the middle third.
         cv::Mat p(48, 64, CV_32F, cv::Scalar(0.0f));
-        p(cv::Rect(21, 0, 22, 48)).setTo(1.0f);
+        if (!nobody)
+            p(cv::Rect(21, 0, 22, 48)).setTo(1.0f);
         return p;
     }
 };
@@ -138,6 +142,7 @@ Rig makeRig(Settings settings = {}, bool safeMode = false, bool withMasker = tru
     timing.outputRetryMs = 100;
     timing.standbyMs = 100;
     timing.stallMs = 600;
+    timing.awayMs = 400;
     rig.engine = std::make_unique<Engine>(std::move(parts), settings, safeMode, timing);
     return rig;
 }
@@ -407,6 +412,116 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().camera, QStringLiteral("live"), 2000);
         QTest::qWait(1000);
         QVERIFY(rig.sink->repeats > 10);
+    }
+
+    // --- status ---------------------------------------------------------
+
+    void statusLineJoinsTheStatusAndTheCountdown() {
+        const qint64 now = 1'000'000;
+        Settings s;
+        QCOMPARE(status::line(s, now), QString());
+        QVERIFY(s.set("status", "deepwork").isEmpty());
+        QCOMPARE(status::line(s, now), QStringLiteral("🎧 Deep work"));
+        QVERIFY(s.set("focus", "25", now).isEmpty());
+        QCOMPARE(status::line(s, now), QStringLiteral("🎧 Deep work · 25:00"));
+        QCOMPARE(status::line(s, now + 25 * 60'000), QStringLiteral("🎧 Deep work"));  // it ended
+        QVERIFY(s.set("status", "Shipping Halo").isEmpty());
+        QCOMPARE(s.status, QStringLiteral("custom"));
+        QCOMPARE(status::line(s, now), QStringLiteral("Shipping Halo · 25:00"));
+        QVERIFY(s.set("status", "off").isEmpty());
+        QCOMPARE(status::line(s, now), QStringLiteral("⏳ Focus · 25:00"));
+        QVERIFY(s.set("status", "brb").isEmpty());
+        QVERIFY(status::isAway(s));
+        QVERIFY(!s.set("focus", "soon").isEmpty());
+        QVERIFY(!s.set("statusStyle", "comic-sans").isEmpty());
+        QVERIFY(s.set("statusCorner", "top_right").isEmpty());
+        QCOMPARE(s.statusCorner, QStringLiteral("top-right"));
+    }
+
+    void countdownReadsLikeAClock() {
+        QCOMPARE(status::countdown(59'001), QStringLiteral("1:00"));
+        QCOMPARE(status::countdown(61'000), QStringLiteral("1:01"));
+        QCOMPARE(status::countdown(3'725'000), QStringLiteral("1:02:05"));
+        QCOMPARE(status::countdown(-5), QStringLiteral("0:00"));
+    }
+
+    void flippedTextIsTheMirrorImage() {
+        const auto plain = overlay::tag("Deep work", overlay::Style::Pill, overlay::Corner::BottomLeft, cv::Size(640, 360), Qt::yellow, false);
+        const auto flipped = overlay::tag("Deep work", overlay::Style::Pill, overlay::Corner::BottomLeft, cv::Size(640, 360), Qt::yellow, true);
+        QVERIFY(!plain.empty());
+        QCOMPARE(plain.at, flipped.at);  // same place, only the letters turn
+        cv::Mat mirrored;
+        cv::flip(plain.bgra, mirrored, 1);
+        QCOMPARE(cv::norm(mirrored, flipped.bgra, cv::NORM_INF), 0.0);
+        QVERIFY(cv::norm(plain.bgra, flipped.bgra, cv::NORM_INF) > 0);
+    }
+
+    void tagsStayInsideTheFrame() {
+        const cv::Size frame(320, 180);
+        for (auto style : {overlay::Style::Pill, overlay::Style::Band, overlay::Style::Neon})
+            for (auto corner : {overlay::Corner::TopLeft, overlay::Corner::TopRight, overlay::Corner::BottomLeft, overlay::Corner::BottomRight}) {
+                const auto layer = overlay::tag(QString(200, 'W'), style, corner, frame, Qt::yellow, false);
+                QVERIFY(cv::Rect(0, 0, frame.width, frame.height).contains(layer.at));
+                QVERIFY(layer.at.x + layer.bgra.cols <= frame.width);
+                QVERIFY(layer.at.y + layer.bgra.rows <= frame.height);
+            }
+    }
+
+    void blendDrawsOnlyWhereTheLayerIs() {
+        cv::Mat frame(100, 100, CV_8UC3, cv::Scalar(0, 0, 0));
+        overlay::Layer layer{cv::Mat(10, 10, CV_8UC4, cv::Scalar(255, 255, 255, 255)), cv::Point(95, 95)};
+        overlay::blend(frame, layer);  // hangs off the corner: clipped
+        QCOMPARE(frame.at<cv::Vec3b>(99, 99), cv::Vec3b(255, 255, 255));
+        QCOMPARE(frame.at<cv::Vec3b>(94, 94), cv::Vec3b(0, 0, 0));
+    }
+
+    void showsTheStatusOnTheFeed() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("passthrough"), 2000);
+        const cv::Rect corner(0, kSize.height - 40, 120, 40);
+        const cv::Mat before = rig.sink->lastFrame()(corner).clone();
+        s.set("status", "shipping");
+        rig.engine->setSettings(s);
+        QTRY_VERIFY_WITH_TIMEOUT(cv::norm(rig.sink->lastFrame()(corner), before, cv::NORM_INF) > 50, 2000);
+    }
+
+    void showsTheAwayCardWhenYouLeaveAndComeBack() {
+        Rig rig = makeRig();
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        rig.masker->nobody = true;
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("away"), 3000);
+        QVERIFY(writesOver(rig.sink, 500) >= 10);  // still a live picture
+        rig.masker->nobody = false;
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+    }
+
+    void watchesForYouEvenWithTheEffectOff() {
+        Settings s;
+        s.effect = Settings::Off;
+        Rig rig = makeRig(s);
+        rig.masker->nobody = true;
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("away"), 3000);
+        s.autoAway = false;
+        rig.engine->setSettings(s);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("passthrough"), 2000);
+    }
+
+    void beRightBackShowsAtOnce() {
+        Settings s;
+        s.set("status", "brb");
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("away"), 2000);
     }
 
     // --- the host and its socket ----------------------------------------

@@ -4,6 +4,7 @@
 #include "ladder.h"
 #include "settings.h"
 
+#include <QColor>
 #include <QJsonObject>
 #include <QMutex>
 #include <QObject>
@@ -27,7 +28,8 @@ struct EngineState {
     QString output = QStringLiteral("missing");
     QString outputDetail;
     QString outputDevice;
-    QString level = QStringLiteral("card");  // see ladder::name
+    // See ladder::name, plus "standby" and "away" (the away card is up).
+    QString level = QStringLiteral("card");
     QStringList readers;                     // the apps watching, "Discord"
     int fps = 0;
     int maskMs = 0;                          // the model's time per frame
@@ -70,6 +72,8 @@ public:
         int outputRetryMs = 2000;     // how often a missing device is looked for
         int stallMs = 3000;           // a silent camera is reopened after this
         int maskFailuresToGiveUp = 5; // model errors in a row before safe mode
+        int awayMs = 10000;           // nobody in the picture this long: away
+        int presenceHz = 5;           // model rate when it only watches for you
     };
 
     Engine(Parts parts, const Settings &settings, bool safeMode, QObject *parent = nullptr);
@@ -86,6 +90,9 @@ public:
     // The next frame the call is sent, as it is sent. Waits at most
     // `timeoutMs`; empty when the engine is in standby or nothing came.
     cv::Mat snapshot(int timeoutMs);
+
+    // The theme's accent, for the status tag's band and glow.
+    void setAccent(const QColor &accent);
 
     // Keeps the camera on with no reader, for the window's preview.
     void setHold(bool hold) { m_hold = hold; m_wake.notify_all(); }
@@ -124,12 +131,14 @@ private:
     Clock::time_point m_maskAt{};
     bool m_maskBroken = false;
     std::atomic<int> m_maskMs{0};
+    std::atomic<int> m_maskHz{15};
     // Asked for by snapshot(); the output loop fills it on its next frame.
     bool m_snapshotWanted = false;
     cv::Mat m_snapshot;
 
     mutable QMutex m_settingsLock;
     Settings m_settings;
+    QColor m_accent{0xFF, 0xD6, 0x0A};
 
     mutable QMutex m_stateLock;
     EngineState m_state;

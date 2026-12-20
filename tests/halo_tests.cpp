@@ -66,8 +66,8 @@ QStringList placeholders(const QString &text) {
     return found;
 }
 
-// Every text the sources hand to qsTr() or tr(), and whether a call passes it
-// a count. It walks the code a token at a time, so a string never hides a
+// Every text the sources hand to qsTr() or tr(), or to translate() and
+// QT_TRANSLATE_NOOP() after a context, and whether a call passes it a count. It walks the code a token at a time, so a string never hides a
 // comment or the other way round, C++'s adjacent literals join, and QML's
 // single quotes count. A text that isn't a literal can't be in a catalog.
 QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
@@ -122,11 +122,29 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
                     ++i;
                 const QString word = code.mid(start, i - start);
                 skipSpace();
-                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                const bool withContext = word == "translate" || word == "QT_TRANSLATE_NOOP";
+                if ((word != "qsTr" && word != "tr" && !withContext) || i >= code.size() || code[i] != '(')
                     continue;
                 ++i;
                 skipSpace();
+                if (withContext) {
+                    // A context, then the text. A translate() whose first
+                    // argument isn't a literal is a definition, not a call.
+                    if (i >= code.size() || code[i] != '"')
+                        continue;
+                    QString context;
+                    literal(&context);
+                    skipSpace();
+                    if (i >= code.size() || code[i] != ',')
+                        continue;
+                    ++i;
+                    skipSpace();
+                }
                 if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    // translate() of a variable translates texts marked with
+                    // QT_TRANSLATE_NOOP, which are found there.
+                    if (withContext)
+                        continue;
                     *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
                     continue;
                 }

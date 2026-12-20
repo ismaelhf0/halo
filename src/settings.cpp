@@ -1,6 +1,10 @@
 #include "settings.h"
 
+#include "overlay.h"
+#include "status.h"
+
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -37,6 +41,13 @@ QJsonObject Settings::toJson() const {
         {"blur", blur},
         {"picture", picture},
         {"mirror", mirror},
+        {"status", status},
+        {"statusText", statusText},
+        {"statusStyle", statusStyle},
+        {"statusCorner", statusCorner},
+        {"flipText", flipText},
+        {"autoAway", autoAway},
+        {"focusEndsAt", double(focusEndsAt)},
         {"width", width},
         {"height", height},
         {"fps", fps},
@@ -59,6 +70,20 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.blur = std::clamp(json.value("blur").toInt(s.blur), 1, 100);
     s.picture = json.value("picture").toString();
     s.mirror = json.value("mirror").toBool(s.mirror);
+    const QString st = json.value("status").toString();
+    if (st == QLatin1String("custom") || status::find(st))
+        s.status = st;
+    s.statusText = json.value("statusText").toString().left(80);
+    bool ok = false;
+    overlay::styleFromName(json.value("statusStyle").toString(), &ok);
+    if (ok)
+        s.statusStyle = json.value("statusStyle").toString().toLower();
+    overlay::cornerFromName(json.value("statusCorner").toString(), &ok);
+    if (ok)
+        s.statusCorner = overlay::cornerName(overlay::cornerFromName(json.value("statusCorner").toString()));
+    s.flipText = json.value("flipText").toBool(s.flipText);
+    s.autoAway = json.value("autoAway").toBool(s.autoAway);
+    s.focusEndsAt = std::max<qint64>(0, qint64(json.value("focusEndsAt").toDouble(0)));
     // Even sizes, within what a webcam app accepts.
     s.width = std::clamp(json.value("width").toInt(s.width), 320, 1920) & ~1;
     s.height = std::clamp(json.value("height").toInt(s.height), 240, 1080) & ~1;
@@ -71,7 +96,7 @@ Settings Settings::fromJson(const QJsonObject &json) {
     return s;
 }
 
-QString Settings::set(const QString &key, const QString &value) {
+QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
     const QString v = value.trimmed();
     auto boolean = [&](bool *out) -> QString {
         const QString l = v.toLower();
@@ -118,6 +143,52 @@ QString Settings::set(const QString &key, const QString &value) {
     }
     if (key == QLatin1String("mirror"))
         return boolean(&mirror);
+    if (key == QLatin1String("flipText"))
+        return boolean(&flipText);
+    if (key == QLatin1String("autoAway"))
+        return boolean(&autoAway);
+    if (key == QLatin1String("status")) {
+        // A preset id, "off", or anything else as the user's own words.
+        const QString l = v.toLower();
+        if (l.isEmpty() || l == QLatin1String("off") || l == QLatin1String("none") || l == QLatin1String("clear")) {
+            status.clear();
+        } else if (status::find(l)) {
+            status = l;
+        } else {
+            status = QStringLiteral("custom");
+            statusText = v.left(80);
+        }
+        return {};
+    }
+    if (key == QLatin1String("statusStyle")) {
+        bool ok = false;
+        const overlay::Style style = overlay::styleFromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("statusStyle takes pill, band or neon");
+        statusStyle = overlay::styleName(style);
+        return {};
+    }
+    if (key == QLatin1String("statusCorner")) {
+        bool ok = false;
+        const overlay::Corner corner = overlay::cornerFromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("statusCorner takes top-left, top-right, bottom-left or bottom-right");
+        statusCorner = overlay::cornerName(corner);
+        return {};
+    }
+    if (key == QLatin1String("focus")) {
+        const QString l = v.toLower();
+        if (l == QLatin1String("off") || l == QLatin1String("stop") || l == QLatin1String("0")) {
+            focusEndsAt = 0;
+            return {};
+        }
+        bool ok = false;
+        const int minutes = v.toInt(&ok);
+        if (!ok || minutes < 1 || minutes > 600)
+            return QStringLiteral("focus takes minutes, 1 to 600, or stop");
+        focusEndsAt = (nowMs ? nowMs : QDateTime::currentMSecsSinceEpoch()) + qint64(minutes) * 60'000;
+        return {};
+    }
     return QStringLiteral("unknown setting %1").arg(key);
 }
 

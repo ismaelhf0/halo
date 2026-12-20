@@ -2,8 +2,11 @@
 
 #include "card.h"
 #include "effects.h"
+#include "overlay.h"
+#include "status.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
 #include <QJsonArray>
 
@@ -89,6 +92,11 @@ void Engine::stop() {
 void Engine::setSettings(const Settings &settings) {
     QMutexLocker lock(&m_settingsLock);
     m_settings = settings;
+}
+
+void Engine::setAccent(const QColor &accent) {
+    QMutexLocker lock(&m_settingsLock);
+    m_accent = accent;
 }
 
 Settings Engine::settings() const {
@@ -229,7 +237,6 @@ void Engine::captureLoop() {
 
 void Engine::maskLoop() {
     Masker *masker = m_parts.masker.get();
-    const auto gap = std::chrono::microseconds(1'000'000 / std::max(1, m_timing.maskHz));
     long seen = -1;
     cv::Mat frame, smoothed;
     Clock::time_point lastRun{};
@@ -240,6 +247,7 @@ void Engine::maskLoop() {
         // Never more often than maskHz: the model is the costliest step, and
         // the smoothing hides the difference above it.
         if (lastRun != Clock::time_point{}) {
+            const auto gap = std::chrono::microseconds(1'000'000 / std::max(1, m_maskHz.load()));
             std::unique_lock lock(m_lock);
             m_wake.wait_until(lock, lastRun + gap, [&] { return !m_running.load(); });
         }
@@ -331,6 +339,13 @@ void Engine::outputLoop() {
     QString cardKey, composedCardKey;
     bool composedOnce = false;
 
+    // The status tag and the away card, drawn again only when their text
+    // (or look) changes.
+    overlay::Layer tagLayer, awayLayer;
+    QString tagKey, awayKey, composedOverlayKey;
+    Clock::time_point personSeenAt = Clock::now(), awaySince{};
+    bool away = false;
+
     int framesThisSecond = 0;
     auto statsAt = Clock::now();
     auto next = Clock::now();
@@ -385,7 +400,10 @@ void Engine::outputLoop() {
             maskBroken = m_maskBroken;
         }
         const bool effectOn = settings.effect != Settings::Off;
-        const bool maskOn = wanted && effectOn && maskUsable && !maskBroken;
+        // With the effect off the model still runs, slowly, to notice you
+        // leaving, when the away card is on.
+        const bool maskOn = wanted && maskUsable && !maskBroken && (effectOn || settings.autoAway);
+        m_maskHz = effectOn ? m_timing.maskHz : m_timing.presenceHz;
         if (maskOn != m_maskWanted) {
             m_maskWanted = maskOn;
             m_wake.notify_all();
@@ -427,10 +445,15 @@ void Engine::outputLoop() {
             if (m_maskAt != maskAt && !m_maskProb.empty()) {
                 m_maskProb.copyTo(probability);
                 maskAt = m_maskAt;
+                // Somebody is in the picture when a few percent of it is
+                // confidently a person.
+                if (size_t(cv::countNonZero(probability > 0.5f)) > probability.total() * 3 / 100)
+                    personSeenAt = m_maskAt;
             }
         }
         cameraState = state().camera;
         now = Clock::now();
+        const qint64 wallNow = QDateTime::currentMSecsSinceEpoch();
 
         ladder::Input in;
         in.haveFrame = frameAt != Clock::time_point{} && !frame.empty();
@@ -439,6 +462,44 @@ void Engine::outputLoop() {
         in.maskAvailable = maskUsable && !maskBroken;
         in.maskAgeMs = maskAt == Clock::time_point{} ? -1 : std::chrono::duration_cast<std::chrono::milliseconds>(now - maskAt).count();
         const ladder::Level level = ladder::decide(in);
+
+        // --- away: chosen ("Be right back"), or nobody seen for a while.
+        // Without a fresh mask Halo can't tell, so it assumes you're there.
+        const bool maskFresh = maskOn && in.maskAgeMs >= 0 && in.maskAgeMs <= ladder::maskStaleMs;
+        if (!maskFresh)
+            personSeenAt = now;
+        const bool nowAway = level != ladder::Level::Card
+                             && (status::isAway(settings)
+                                 || (settings.autoAway && now - personSeenAt > std::chrono::milliseconds(m_timing.awayMs)));
+        if (nowAway && !away)
+            awaySince = status::isAway(settings) ? now : personSeenAt;
+        away = nowAway;
+
+        QColor accent;
+        {
+            QMutexLocker lock(&m_settingsLock);
+            accent = m_accent;
+        }
+        QString overlayKey;
+        if (away) {
+            const QString title = status::awayTitle(settings);
+            const QString detail = status::awayDetail(std::chrono::duration_cast<std::chrono::milliseconds>(now - awaySince).count());
+            const QString key = title + '|' + detail + '|' + (settings.flipText ? "f" : "");
+            if (key != awayKey) {
+                awayKey = key;
+                awayLayer = overlay::away(title, detail, m_size, settings.flipText);
+            }
+            overlayKey = QStringLiteral("away|") + awayKey;
+        } else {
+            const QString text = status::line(settings, wallNow);
+            const QString key = text + '|' + settings.statusStyle + '|' + settings.statusCorner + '|' + (settings.flipText ? "f" : "") + accent.name();
+            if (key != tagKey) {
+                tagKey = key;
+                tagLayer = overlay::tag(text, overlay::styleFromName(settings.statusStyle), overlay::cornerFromName(settings.statusCorner),
+                                        m_size, accent, settings.flipText);
+            }
+            overlayKey = tagKey;
+        }
 
         if (level == ladder::Level::Card) {
             QString title, detail;
@@ -466,13 +527,14 @@ void Engine::outputLoop() {
         // Compose only when something changed; otherwise the last frame goes
         // out again without being converted. A camera slower than the clock
         // costs nothing extra.
-        const bool changed = out.empty() || settingsChanged || level != lastLevel
+        const bool changed = out.empty() || settingsChanged || level != lastLevel || overlayKey != composedOverlayKey
                              || (level == ladder::Level::Card ? cardKey != composedCardKey
                                                               : seenSeq != composedSeq || (level == ladder::Level::Effects && maskAt != composedMaskAt));
         // Composed even with no virtual camera to write to, so the preview
         // and snapshots work while it's being set up.
         if (changed) {
-            switch (level) {
+            // While away the effect is never seen; skip composing it.
+            if (!away || level == ladder::Level::Card) switch (level) {
             case ladder::Level::Effects: {
                 const bool usePicture = settings.effect == Settings::Picture && !picture.empty();
                 mask = effects::shapeMask(probability, m_size, usePicture);
@@ -487,11 +549,24 @@ void Engine::outputLoop() {
                 effects::blurBackground(frame, std::max(settings.blur, 40), out);
                 break;
             case ladder::Level::Passthrough:
-                out = frame;
+                // A copy: the status is drawn into `out`, and `frame` may be
+                // composed again.
+                frame.copyTo(out);
                 break;
             case ladder::Level::Card:
-                out = cardFrame;
+                cardFrame.copyTo(out);
                 break;
+            }
+            if (level != ladder::Level::Card) {
+                if (away) {
+                    // The room and you both blurred and dimmed, the card's
+                    // words over them: clearly "not here", still alive.
+                    effects::blurBackground(frame, 60, out);
+                    out.convertTo(out, -1, 0.5, 0);
+                    overlay::blend(out, awayLayer);
+                } else {
+                    overlay::blend(out, tagLayer);
+                }
             }
             {
                 std::lock_guard lock(m_lock);
@@ -503,6 +578,7 @@ void Engine::outputLoop() {
             composedSeq = seenSeq;
             composedMaskAt = maskAt;
             composedCardKey = cardKey;
+            composedOverlayKey = overlayKey;
             lastLevel = level;
             if (level != ladder::Level::Card)
                 ++framesThisSecond;
@@ -524,7 +600,7 @@ void Engine::outputLoop() {
             const int maskMs = m_maskWanted ? m_maskMs.load() : 0;
             updateState([&](EngineState &s) { s.fps = fps; s.maskMs = maskMs; });
         }
-        updateState([&](EngineState &s) { s.level = ladder::name(level); });
+        updateState([&](EngineState &s) { s.level = away ? QStringLiteral("away") : ladder::name(level); });
 
         // A fixed clock. After a hiccup it starts again from now rather than
         // writing a burst of frames to catch up.

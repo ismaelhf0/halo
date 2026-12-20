@@ -1,7 +1,35 @@
 {
-  "%Ln presses": { "one": "%Ln press", "other": "%Ln presses" },
+  "%Ln presses": {
+    "one": "%Ln press",
+    "other": "%Ln presses"
+  },
+  "Another app has the camera. Halo takes it back when it's free.": "Another app has the camera. Halo takes it back when it's free.",
+  "Away for %n min": {
+    "one": "Away for %n min",
+    "other": "Away for %n min"
+  },
+  "Be right back": "Be right back",
+  "Being creative": "Being creative",
+  "Camera in use": "Camera in use",
+  "Camera paused": "Camera paused",
   "Count": "Count",
   "Count one more": "Count one more",
+  "Debugging": "Debugging",
+  "Deep work": "Deep work",
+  "Do not disturb": "Do not disturb",
+  "Eating": "Eating",
+  "Focus · %1": "Focus · %1",
+  "In a meeting": "In a meeting",
+  "Just listening": "Just listening",
+  "Just stepped away": "Just stepped away",
+  "Looking for it…": "Looking for it…",
+  "No camera": "No camera",
+  "Out for lunch": "Out for lunch",
   "Quit": "Quit",
-  "Show or hide the shortcuts": "Show or hide the shortcuts"
+  "Reconnecting…": "Reconnecting…",
+  "Shipping": "Shipping",
+  "Show or hide the shortcuts": "Show or hide the shortcuts",
+  "Starting camera…": "Starting camera…",
+  "Thinking": "Thinking",
+  "Working hard": "Working hard"
 }

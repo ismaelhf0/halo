@@ -4,6 +4,7 @@
 #include "devices.h"
 #include "enginehost.h"
 #include "settings.h"
+#include "theme.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -38,7 +39,17 @@ const char *usage =
     "                         blur 1-100\n"
     "                         picture PATH\n"
     "                         mirror on|off|toggle\n"
+    "                         status PRESET|TEXT|off\n"
+    "                         statusStyle pill|band|neon\n"
+    "                         statusCorner top-left|top-right|bottom-left|bottom-right\n"
+    "                         flipText on|off|toggle\n"
+    "                         autoAway on|off\n"
     "  toggle               turn the effect off or back on\n"
+    "  say PRESET|TEXT|off  put a status on the camera: brb, working, deepwork,\n"
+    "                       creative, debugging, shipping, thinking, meeting,\n"
+    "                       eating, listening, dnd, lunch, or your own words\n"
+    "  focus MINUTES|stop   show a focus countdown on the camera\n"
+    "  flip                 mirror the status text, for an app that mirrors you\n"
     "  snapshot FILE        save what the call sees now, as an image\n"
     "  doctor [--json]      check everything Halo needs, and say how to fix it\n"
     "  engine [--safe]      run the engine (what halo.service runs)\n"
@@ -64,6 +75,10 @@ int runEngine(const QStringList &args) {
     EngineHost::Options options = EngineHost::defaultOptions();
     options.forceSafeMode = args.contains(QStringLiteral("--safe"));
     EngineHost host(options);
+    // The status tag's band and glow take the theme's accent, live.
+    Theme theme;
+    host.engine()->setAccent(theme.accent());
+    QObject::connect(&theme, &Theme::changed, &host, [&] { host.engine()->setAccent(theme.accent()); });
     QString error;
     if (!host.start(&error)) {
         err(error);
@@ -93,6 +108,11 @@ QString describe(const QJsonObject &reply) {
                  .arg(s.value("effect").toString())
                  .arg(s.value("blur").toInt())
                  .arg(s.value("mirror").toBool() ? QStringLiteral(", mirrored") : QString());
+    const QString status = s.value("status").toString();
+    if (!status.isEmpty())
+        lines << QStringLiteral("status   %1%2")
+                     .arg(status == QLatin1String("custom") ? s.value("statusText").toString() : status,
+                          s.value("flipText").toBool() ? QStringLiteral(" (text flipped)") : QString());
     lines << QStringLiteral("watching %1").arg(readers.isEmpty() ? QStringLiteral("nobody") : readers.join(", "));
     if (st.value("fps").toInt() > 0)
         lines << QStringLiteral("speed    %1 fps, model %2 ms").arg(st.value("fps").toInt()).arg(st.value("maskMs").toInt());
@@ -247,6 +267,22 @@ int run(const QStringList &args) {
     }
     if (cmd == QLatin1String("toggle"))
         return runSet(QStringLiteral("effect"), QStringLiteral("toggle"));
+    if (cmd == QLatin1String("say")) {
+        if (args.size() < 2) {
+            err(QStringLiteral("usage: halo say PRESET|TEXT|off"));
+            return 2;
+        }
+        return runSet(QStringLiteral("status"), args.mid(1).join(' '));
+    }
+    if (cmd == QLatin1String("focus")) {
+        if (args.size() != 2) {
+            err(QStringLiteral("usage: halo focus MINUTES|stop"));
+            return 2;
+        }
+        return runSet(QStringLiteral("focus"), args[1]);
+    }
+    if (cmd == QLatin1String("flip"))
+        return runSet(QStringLiteral("flipText"), QStringLiteral("toggle"));
     if (cmd == QLatin1String("snapshot")) {
         if (args.size() != 2) {
             err(QStringLiteral("usage: halo snapshot FILE"));
