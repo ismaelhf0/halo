@@ -11,21 +11,23 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs dnn)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs dnn videoio)
 find_package(PkgConfig REQUIRED)
 # PipeWire: Halo's camera as a node that Discord and browsers list.
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
-# The person-segmentation model (PP-HumanSeg from OpenCV Zoo, Apache-2.0,
-# 6.2 MB) is compiled into the binary, so the app runs with nothing to
-# download at first start. It is fetched once into models/ and checked
-# against its hash; it is not kept in git.
-set(HALO_MODEL ${CMAKE_SOURCE_DIR}/models/pphumanseg.onnx)
-set(HALO_MODEL_SHA256 552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24)
+# The person-segmentation model: MediaPipe's selfie segmentation, landscape
+# (Google, Apache-2.0, 250 KB), the one made for video calls: 256x144, so a
+# 16:9 webcam frame isn't squashed, and about 3 ms a frame on one core. It
+# is compiled into the binary, so the app runs with nothing to download at
+# first start. It is fetched once into models/ and checked against its
+# hash; it is not kept in git.
+set(HALO_MODEL ${CMAKE_SOURCE_DIR}/models/selfie_segmentation_landscape.tflite)
+set(HALO_MODEL_SHA256 a77d03f4659b9f6b6c1f5106947bf40e99d7655094b6527f214ea7d451106edd)
 if(NOT EXISTS ${HALO_MODEL})
   message(STATUS "Downloading the person model")
   file(DOWNLOAD
-    https://huggingface.co/opencv/human_segmentation_pphumanseg/resolve/main/human_segmentation_pphumanseg_2023mar.onnx
+    https://storage.googleapis.com/mediapipe-assets/selfie_segmentation_landscape.tflite
     ${HALO_MODEL} EXPECTED_HASH SHA256=${HALO_MODEL_SHA256} TLS_VERIFY ON STATUS model_status)
   list(GET model_status 0 model_code)
   if(NOT model_code EQUAL 0)
@@ -35,10 +37,10 @@ if(NOT EXISTS ${HALO_MODEL})
 endif()
 file(SHA256 ${HALO_MODEL} model_hash)
 if(NOT model_hash STREQUAL HALO_MODEL_SHA256)
-  message(FATAL_ERROR "models/pphumanseg.onnx doesn't match its hash; delete it to download it again")
+  message(FATAL_ERROR "models/selfie_segmentation_landscape.tflite doesn't match its hash; delete it to download it again")
 endif()
 file(WRITE ${CMAKE_BINARY_DIR}/model.qrc
-  "<RCC><qresource prefix=\"/model\"><file alias=\"pphumanseg.onnx\">${HALO_MODEL}</file></qresource></RCC>\n")
+  "<RCC><qresource prefix=\"/model\"><file alias=\"selfie.tflite\">${HALO_MODEL}</file></qresource></RCC>\n")
 qt_add_big_resources(halo_model ${CMAKE_BINARY_DIR}/model.qrc)
 
 # Everything but main.cpp, shared by the app and the tests, so each source

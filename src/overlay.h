@@ -36,5 +36,8 @@ Layer away(const QString &title, const QString &detail, cv::Size frame, bool fli
 // Draws `layer` over `bgr`, in place. A layer that falls partly outside the
 // frame is clipped.
 void blend(cv::Mat &bgr, const Layer &layer);
+// The same, at `opacity` (0..1) and moved by `shift`: for fading and
+// sliding a layer in or out.
+void blend(cv::Mat &bgr, const Layer &layer, float opacity, cv::Point shift);
 
 }  // namespace overlay

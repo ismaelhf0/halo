@@ -39,6 +39,7 @@ const char *usage =
     "                         effect off|blur|picture|toggle\n"
     "                         blur 1-100\n"
     "                         picture PATH\n"
+    "                         background 1-6|next|previous\n"
     "                         mirror on|off|toggle\n"
     "                         status PRESET|TEXT|off\n"
     "                         statusStyle pill|band|neon\n"
@@ -46,6 +47,18 @@ const char *usage =
     "                         flipText on|off|toggle\n"
     "                         statusSize 50-300|bigger|smaller|reset\n"
     "                         autoAway on|off\n"
+    "                         layout camera|screen|bubble|side\n"
+    "                         bubbleSize small|medium|large|22-40\n"
+    "                         bubbleCorner top-left|top-right|bottom-left|bottom-right\n"
+    "                         pointer on|off\n"
+    "                         preset natural|warm|cool|studio|lowlight|vivid\n"
+    "                         brightness|contrast|saturation|warmth -100-100\n"
+    "                         sharpness|shadows|denoise 0-100\n"
+    "                         flicker off|50|60\n"
+    "                         autoLight on|off\n"
+    "                         edgeTightness -50-50\n"
+    "                         steadiness|dimBackground 0-100\n"
+    "                         tuning reset\n"
     "  toggle               turn the effect off or back on\n"
     "  say PRESET|TEXT|off  put a status on the camera: brb, working, deepwork,\n"
     "                       creative, debugging, shipping, thinking, meeting,\n"
@@ -54,6 +67,14 @@ const char *usage =
     "  flip                 mirror the status text, for an app that mirrors you\n"
     "  size bigger|smaller|reset|PERCENT\n"
     "                       the status text's size (50 to 300%)\n"
+    "  background [SLOT|next|add SLOT FILE|clear SLOT]\n"
+    "                       six backgrounds, pictures or video loops (mp4,\n"
+    "                       webm, mov, mkv, gif): use one, or fill a slot.\n"
+    "                       With no argument, lists them\n"
+    "  screen [LAYOUT|pick|off]\n"
+    "                       share your screen in the camera: bubble (you in a\n"
+    "                       corner, the default), side, or screen (no camera);\n"
+    "                       pick asks which monitor or window again\n"
     "  snapshot FILE        save what the call sees now, as an image\n"
     "  doctor [--json]      check everything Halo needs, and say how to fix it\n"
     "  engine [--safe]      run the engine (what halo.service runs)\n"
@@ -123,6 +144,11 @@ QString describe(const QJsonObject &reply) {
                      .arg(status == QLatin1String("custom") ? s.value("statusText").toString() : status,
                           s.value("flipText").toBool() ? QStringLiteral(" (text flipped)") : QString())
                  + QStringLiteral(", size %1%").arg(s.value("statusSize").toInt(100));
+    const QString screen = st.value("screen").toString();
+    if (s.value("layout").toString() != QLatin1String("camera") || (screen != QLatin1String("off") && !screen.isEmpty()))
+        lines << QStringLiteral("screen   %1, %2%3")
+                     .arg(screen, s.value("layout").toString(),
+                          st.value("screenDetail").toString().isEmpty() ? QString() : ": " + st.value("screenDetail").toString());
     lines << QStringLiteral("watching %1").arg(readers.isEmpty() ? QStringLiteral("nobody") : readers.join(", "));
     if (st.value("fps").toInt() > 0)
         lines << QStringLiteral("speed    %1 fps, model %2 ms").arg(st.value("fps").toInt()).arg(st.value("maskMs").toInt());
@@ -142,6 +168,69 @@ int runStatus(const QStringList &args) {
         return 1;
     }
     out(describe(reply));
+    return 0;
+}
+
+int runSet(const QString &key, const QString &value);
+
+int runBackground(const QStringList &args) {
+    const QString what = args.value(0).toLower();
+    QJsonObject request;
+    if (what.isEmpty()) {
+        const QJsonObject reply = ControlClient::request({{"cmd", "get"}});
+        if (!reply.value("ok").toBool()) {
+            err(reply.value("error").toString());
+            return 1;
+        }
+        const QJsonObject s = reply.value("settings").toObject();
+        const QJsonArray filled = s.value("backgrounds").toArray();
+        const int inUse = s.value("effect").toString() == QLatin1String("picture") ? s.value("background").toInt(-1) : -1;
+        for (int i = 0; i < 6; ++i) {
+            const QString path = filled.at(i).toString();
+            out(QStringLiteral("%1 %2  %3").arg(i == inUse ? "▶" : " ").arg(i + 1)
+                    .arg(path.isEmpty() ? QStringLiteral("(empty)") : QFileInfo(path).fileName()));
+        }
+        return 0;
+    }
+    if (what == QLatin1String("add")) {
+        if (args.size() != 3) {
+            err(QStringLiteral("usage: halo background add SLOT FILE"));
+            return 2;
+        }
+        request = {{"cmd", "background"}, {"action", "add"}, {"slot", args[1].toInt()}, {"path", QFileInfo(args[2]).absoluteFilePath()}};
+    } else if (what == QLatin1String("clear")) {
+        if (args.size() != 2) {
+            err(QStringLiteral("usage: halo background clear SLOT"));
+            return 2;
+        }
+        request = {{"cmd", "background"}, {"action", "clear"}, {"slot", args[1].toInt()}};
+    } else {
+        return runSet(QStringLiteral("background"), what);
+    }
+    const QJsonObject reply = ControlClient::request(request, 30000);
+    if (!reply.value("ok").toBool()) {
+        err(reply.value("error").toString());
+        return 1;
+    }
+    return 0;
+}
+
+int runScreen(const QStringList &args) {
+    const QString what = args.value(0, QStringLiteral("bubble")).toLower();
+    QJsonObject request;
+    if (what == QLatin1String("pick"))
+        request = {{"cmd", "screen"}, {"action", "pick"}};
+    else if (what == QLatin1String("off") || what == QLatin1String("stop"))
+        request = {{"cmd", "screen"}, {"action", "stop"}};
+    else
+        request = {{"cmd", "set"}, {"key", "layout"}, {"value", what}};
+    const QJsonObject reply = ControlClient::request(request);
+    if (!reply.value("ok").toBool()) {
+        err(reply.value("error").toString());
+        return 1;
+    }
+    if (request.value("cmd") == QLatin1String("screen") ? what == QLatin1String("pick") : what != QLatin1String("camera"))
+        out(QStringLiteral("Pick a monitor or window in the desktop's picker, if it asks."));
     return 0;
 }
 
@@ -303,6 +392,15 @@ int run(const QStringList &args) {
     }
     if (cmd == QLatin1String("flip"))
         return runSet(QStringLiteral("flipText"), QStringLiteral("toggle"));
+    if (cmd == QLatin1String("background") || cmd == QLatin1String("bg"))
+        return runBackground(args.mid(1));
+    if (cmd == QLatin1String("screen")) {
+        if (args.size() > 2) {
+            err(QStringLiteral("usage: halo screen [bubble|side|screen|pick|off]"));
+            return 2;
+        }
+        return runScreen(args.mid(1));
+    }
     if (cmd == QLatin1String("snapshot")) {
         if (args.size() != 2) {
             err(QStringLiteral("usage: halo snapshot FILE"));

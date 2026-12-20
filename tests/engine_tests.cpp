@@ -7,17 +7,25 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "backdrop.h"
 #include "cli.h"
 #include "control.h"
 #include "crashguard.h"
 #include "devices.h"
+#include "effects.h"
 #include "engine.h"
 #include "enginehost.h"
 #include "ladder.h"
+#include "layout.h"
+#include "screen.h"
+#include "segmenter.h"
 #include "overlay.h"
 #include "status.h"
 #include "settings.h"
 #include "fakes.h"
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <atomic>
 #include <mutex>
@@ -452,6 +460,549 @@ private slots:
         rig.engine->start();
         rig.sink->setReaders({"Discord"});
         QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("away"), 2000);
+    }
+
+    // --- a shared screen -------------------------------------------------
+
+    void layoutsPutTheScreenAndYouWhereTheySay() {
+        const cv::Size size(320, 180);
+        const cv::Mat screen(180, 320, CV_8UC3, cv::Scalar(255, 0, 0));  // blue
+        const cv::Mat camera(180, 320, CV_8UC3, cv::Scalar(0, 0, 255));  // red
+        cv::Mat out;
+
+        layout::compose(layout::Kind::Camera, screen, camera, overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 160), cv::Vec3b(0, 0, 255));
+
+        layout::compose(layout::Kind::Screen, screen, camera, overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 160), cv::Vec3b(255, 0, 0));
+        QCOMPARE(out.at<cv::Vec3b>(170, 310), cv::Vec3b(255, 0, 0));
+
+        // The bubble: 54 px across, 8 px from the bottom-right corner.
+        layout::compose(layout::Kind::Bubble, screen, camera, overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 160), cv::Vec3b(255, 0, 0));
+        QCOMPARE(out.at<cv::Vec3b>(180 - 8 - 27, 320 - 8 - 27), cv::Vec3b(0, 0, 255));
+        QCOMPARE(out.at<cv::Vec3b>(10, 10), cv::Vec3b(255, 0, 0));  // round: the box's corner is screen
+        layout::compose(layout::Kind::Bubble, screen, camera, overlay::Corner::TopLeft, 40, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(8 + 36, 8 + 36), cv::Vec3b(0, 0, 255));
+
+        // Side by side: you on the right, the screen letterboxed on the left.
+        layout::compose(layout::Kind::Side, screen, camera, overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 300), cv::Vec3b(0, 0, 255));
+        QCOMPARE(out.at<cv::Vec3b>(90, 100), cv::Vec3b(255, 0, 0));
+
+        // No camera frame yet: the screen takes its space. No screen: the camera.
+        layout::compose(layout::Kind::Side, screen, cv::Mat(), overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 300), cv::Vec3b(255, 0, 0));
+        layout::compose(layout::Kind::Bubble, cv::Mat(), camera, overlay::Corner::BottomRight, 30, size, out);
+        QCOMPARE(out.at<cv::Vec3b>(90, 160), cv::Vec3b(0, 0, 255));
+    }
+
+    void layoutsGlideBetweenEachOther() {
+        QCOMPARE(layout::ease(0), 0.0f);
+        QCOMPARE(layout::ease(1), 1.0f);
+        QCOMPARE(layout::ease(0.5f), 0.5f);
+        QVERIFY(layout::ease(0.1f) < 0.1f);  // slow to start
+        const cv::Size size(320, 180);
+        const layout::Geometry a = layout::geometry(layout::Kind::Camera, overlay::Corner::BottomRight, 30, size);
+        const layout::Geometry b = layout::geometry(layout::Kind::Bubble, overlay::Corner::BottomRight, 30, size);
+        QCOMPARE(layout::mix(a, b, 0), a);
+        QCOMPARE(layout::mix(a, b, 1), b);
+        const layout::Geometry half = layout::mix(a, b, 0.5f);
+        QVERIFY(half.camera.width < a.camera.width && half.camera.width > b.camera.width);
+        QCOMPARE(half.round, 0.5f);
+
+        // Half way, the camera is a rounded box over a half-faded screen.
+        const cv::Mat screen(180, 320, CV_8UC3, cv::Scalar(255, 0, 0));
+        const cv::Mat camera(180, 320, CV_8UC3, cv::Scalar(0, 0, 255));
+        cv::Mat out;
+        layout::draw(half, screen, camera, size, out);
+        const cv::Point inside(int(half.camera.x + half.camera.width / 2), int(half.camera.y + half.camera.height / 2));
+        QCOMPARE(out.at<cv::Vec3b>(inside), cv::Vec3b(0, 0, 255));
+        const cv::Vec3b behind = out.at<cv::Vec3b>(5, 5);
+        QVERIFY(behind[0] > 100 && behind[0] < 200);
+    }
+
+    void screenSettingsAreCheckedOnTheWayIn() {
+        Settings s;
+        QCOMPARE(s.layout, QStringLiteral("camera"));
+        QVERIFY(s.set("layout", "side-by-side").isEmpty());
+        QCOMPARE(s.layout, QStringLiteral("side"));
+        QVERIFY(!s.set("layout", "fullscreen").isEmpty());
+        QVERIFY(s.set("bubbleSize", "large").isEmpty());
+        QCOMPARE(s.bubbleSize, 40);
+        QVERIFY(!s.set("bubbleSize", "99").isEmpty());
+        QVERIFY(s.set("bubbleCorner", "top-left").isEmpty());
+        QVERIFY(s.set("pointer", "off").isEmpty());
+        QVERIFY(!s.pointer);
+        s.screenToken = "abc";
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+
+        QJsonObject bad = s.toJson();
+        bad["layout"] = "everything";
+        bad["bubbleSize"] = 500;
+        bad["bubbleCorner"] = "middle";
+        const Settings loaded = Settings::fromJson(bad);
+        QCOMPARE(loaded.layout, QStringLiteral("camera"));
+        QCOMPARE(loaded.bubbleSize, 40);
+        QCOMPARE(loaded.bubbleCorner, QStringLiteral("bottom-right"));  // the default
+    }
+
+    void showsTheSharedScreenWithYouInABubble() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        s.layout = "bubble";
+        Rig rig = makeRig(s);
+        ScreenFrames screen;
+        rig.engine->setScreen(&screen);
+        screen.setLive(true);
+        screen.put(cv::Mat(240, 320, CV_8UC3, cv::Scalar(255, 0, 0)));
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("passthrough"), 2000);
+        QVERIFY(screen.wanted);
+        // The screen in the middle, the grey camera in the bubble.
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sink->lastFrame().at<cv::Vec3b>(120, 160), cv::Vec3b(255, 0, 0), 2000);
+        // The camera glides down into its bubble, then stays there.
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const cv::Vec3b you = rig.sink->lastFrame().at<cv::Vec3b>(240 - 8 - 36, 320 - 8 - 36);
+            return std::abs(int(you[0]) - int(you[2])) < 30;
+        }(), 2000);
+
+        // A status in the bubble's corner pushes the bubble to the other side.
+        s.statusCorner = "bottom-right";
+        s.set("status", "shipping");
+        rig.engine->setSettings(s);
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const cv::Vec3b left = rig.sink->lastFrame().at<cv::Vec3b>(240 - 8 - 36, 8 + 36);
+            return std::abs(int(left[0]) - int(left[2])) < 30;
+        }(), 2000);
+
+        // The share drops: the camera fills the picture again, never black.
+        screen.setLive(false);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.sink->lastFrame().at<cv::Vec3b>(121, 160)[2] > 150, 2000);
+    }
+
+    void switchingLayoutsGlidesInsteadOfJumping() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        Rig rig = makeRig(s);
+        ScreenFrames screen;
+        rig.engine->setScreen(&screen);
+        screen.setLive(true);
+        screen.put(cv::Mat(240, 320, CV_8UC3, cv::Scalar(255, 0, 0)));
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("passthrough"), 2000);
+        QTest::qWait(200);
+        auto blueShare = [&] {
+            const cv::Mat f = rig.sink->lastFrame();
+            // Bluish: the screen, faded in part way or all the way.
+            std::vector<cv::Mat> c;
+            cv::split(f, c);
+            const cv::Mat blue = c[0] > c[2] + 40;
+            return double(cv::countNonZero(blue)) / double(f.total());
+        };
+        QVERIFY(blueShare() < 0.01);  // the camera alone
+        s.layout = "bubble";
+        rig.engine->setSettings(s);
+        // On its way, the picture is part screen, part camera, for a while.
+        int between = 0;
+        for (int i = 0; i < 40; ++i) {
+            const double share = blueShare();
+            if (share > 0.05 && share < 0.7)
+                ++between;
+            QTest::qWait(20);
+        }
+        QVERIFY2(between >= 3, qPrintable(QStringLiteral("only %1 frames on the way").arg(between)));
+        QTRY_VERIFY_WITH_TIMEOUT(blueShare() > 0.8, 2000);
+    }
+
+    void theScreenAloneLetsTheCameraGo() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.layout = "screen";
+        Rig rig = makeRig(s);
+        ScreenFrames screen;
+        rig.engine->setScreen(&screen);
+        screen.setLive(true);
+        screen.put(cv::Mat(240, 320, CV_8UC3, cv::Scalar(255, 0, 0)));
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("screen"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sink->lastFrame().at<cv::Vec3b>(120, 160), cv::Vec3b(255, 0, 0), 2000);
+        QVERIFY(writesOver(rig.sink, 500) >= 10);
+        QCOMPARE(rig.camera->opens.load(), 0);  // the camera light stays off
+
+        // When the screen goes, the camera comes back on.
+        screen.setLive(false);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("passthrough"), 2000);
+        QVERIFY(rig.camera->isOpen());
+    }
+
+    void beRightBackCoversASharedScreen() {
+        Settings s;
+        s.layout = "bubble";
+        Rig rig = makeRig(s);
+        ScreenFrames screen;
+        rig.engine->setScreen(&screen);
+        screen.setLive(true);
+        screen.put(cv::Mat(240, 320, CV_8UC3, cv::Scalar(255, 0, 0)));
+        rig.masker->nobody = true;  // out of the bubble: not away while sharing
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        QTest::qWait(800);
+        QCOMPARE(rig.engine->state().level, QStringLiteral("effects"));
+        s.set("status", "brb");
+        rig.engine->setSettings(s);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("away"), 2000);
+    }
+
+    void hostStartsOnTheCameraAndKeepsThePickToItself() {
+        QTemporaryDir dir;
+        EngineHost::Options options;
+        options.settingsPath = dir.filePath("settings.json");
+        options.socketPath = dir.filePath("control.sock");
+        options.crashFile = dir.filePath("starts");
+        Settings saved;
+        saved.layout = "side";
+        Rig rig = makeRig(saved);
+        Engine *engine = rig.engine.get();
+        EngineHost host(options, std::move(rig.engine));
+        QCOMPARE(engine->settings().layout, QStringLiteral("camera"));
+        QString error;
+        QVERIFY(host.start(&error));
+        QVERIFY(!host.handle({{"cmd", "set"}, {"key", "screenToken"}, {"value", "x"}}, 0).value("ok").toBool());
+        QVERIFY(!host.handle({{"cmd", "screen"}, {"action", "dance"}}, 0).value("ok").toBool());
+        QCOMPARE(host.handle({{"cmd", "screen"}, {"action", "stop"}}, 0).value("state").toObject().value("screen").toString(),
+                 QStringLiteral("off"));
+    }
+
+    // --- backgrounds ------------------------------------------------------
+
+    void startersAreDrawnAndTheLoopRunsRound() {
+        const cv::Size size(160, 90);
+        QVector<cv::Mat> stills;
+        for (int i = 0; i < 5; ++i) {
+            stills << backdrop::starter(i, size);
+            QCOMPARE(stills.last().size(), size);
+            QCOMPARE(stills.last().type(), CV_8UC3);
+            for (int j = 0; j < i; ++j)
+                QVERIFY2(cv::norm(stills[i], stills[j], cv::NORM_L1) / stills[i].total() > 10, "two starters look the same");
+        }
+        // The loop's last frame runs into its first; mid-loop it has moved.
+        const int count = 48;
+        const cv::Mat first = backdrop::drift(0, count, size), again = backdrop::drift(count, count, size);
+        QVERIFY(cv::norm(first, again, cv::NORM_L1) / first.total() < 2);
+        QVERIFY(cv::norm(first, backdrop::drift(count / 2, count, size), cv::NORM_L1) / first.total() > 5);
+        QVERIFY(backdrop::isVideo("/a/b.MP4") && backdrop::isVideo("x.gif") && !backdrop::isVideo("x.png"));
+    }
+
+    void aVideoLoopPlaysOnlyWhileShown() {
+        QTemporaryDir dir;
+        const QStringList made = backdrop::makeStarters(dir.path(), {160, 90});
+        QCOMPARE(made.size(), 6);
+        for (const QString &path : made) {
+            QVERIFY2(QFileInfo::exists(path), qPrintable(path));
+            QVERIFY(QFileInfo::exists(backdrop::thumbPath(path)));
+        }
+        Backdrop loop({320, 240});
+        QVERIFY(loop.open(made.last()));
+        QVERIFY(loop.isVideo());
+        cv::Mat frame;
+        long seq = -1;
+        QVERIFY(loop.latest(frame, &seq));  // the first frame, at once
+        QCOMPARE(frame.size(), cv::Size(320, 240));
+        const long paused = seq;
+        QTest::qWait(300);
+        loop.latest(frame, &seq);
+        QCOMPARE(seq, paused);  // not shown: not decoding
+        loop.setActive(true);
+        // 8 s at 24 fps: more than a loop's worth, so it has come round.
+        QTRY_VERIFY_WITH_TIMEOUT((loop.latest(frame, &seq), seq > paused + 10), 3000);
+        Backdrop broken({320, 240});
+        QVERIFY(!broken.open(dir.filePath("nothing.mp4")));
+    }
+
+    void backgroundSlotsStepAndRefuseEmptyOnes() {
+        Settings s;
+        QVERIFY(!s.set("background", "next").isEmpty());  // none yet
+        s.backgrounds = {"/a.jpg", "", "/c.mp4", "", "", ""};
+        QVERIFY(!s.set("background", "2").isEmpty());
+        QVERIFY(!s.set("background", "7").isEmpty());
+        QVERIFY(s.set("background", "3").isEmpty());
+        QCOMPARE(s.picture, QStringLiteral("/c.mp4"));
+        QCOMPARE(s.effect, int(Settings::Picture));
+        QVERIFY(s.set("background", "next").isEmpty());
+        QCOMPARE(s.background, 0);
+        QVERIFY(s.set("background", "previous").isEmpty());
+        QCOMPARE(s.background, 2);
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+    }
+
+    void hostCopiesAddedBackgroundsAndRemovesOnlyItsOwn() {
+        QTemporaryDir dir;
+        EngineHost::Options options;
+        options.settingsPath = dir.filePath("settings.json");
+        options.socketPath = dir.filePath("control.sock");
+        options.crashFile = dir.filePath("starts");
+        options.backgroundsDir = dir.filePath("backgrounds");
+        Settings first;
+        first.backgrounds = {"", "", "", "", "", ""};  // no starter set
+        Rig rig = makeRig(first);
+        Engine *engine = rig.engine.get();
+        EngineHost host(options, std::move(rig.engine));
+        const QString original = dir.filePath("mine.png");
+        QVERIFY(cv::imwrite(original.toStdString(), backdrop::starter(2, {160, 90})));
+
+        QJsonObject reply = host.handle({{"cmd", "background"}, {"action", "add"}, {"slot", 2}, {"path", original}}, 0);
+        QVERIFY2(reply.value("ok").toBool(), qPrintable(reply.value("error").toString()));
+        const QString copy = engine->settings().backgrounds[1];
+        QVERIFY(copy.startsWith(options.backgroundsDir));
+        QVERIFY(QFileInfo::exists(copy) && QFileInfo::exists(backdrop::thumbPath(copy)));
+        QCOMPARE(engine->settings().picture, copy);
+        QCOMPARE(engine->settings().background, 1);
+
+        host.handle({{"cmd", "background"}, {"action", "clear"}, {"slot", 2}}, 0);
+        QVERIFY(!QFileInfo::exists(copy));
+        QVERIFY(QFileInfo::exists(original));  // never the user's own file
+        QVERIFY(engine->settings().picture.isEmpty());
+        QCOMPARE(engine->settings().effect, int(Settings::Blur));
+
+        const QString text = dir.filePath("notes.txt");
+        QFile f(text);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("not a picture");
+        f.close();
+        QVERIFY(!host.handle({{"cmd", "background"}, {"action", "add"}, {"slot", 1}, {"path", text}}, 0).value("ok").toBool());
+        QVERIFY(!host.handle({{"cmd", "background"}, {"action", "add"}, {"slot", 9}, {"path", original}}, 0).value("ok").toBool());
+    }
+
+    // --- the cutout and the picture ---------------------------------------
+
+    void theCutoutSnapsToTheFramesOwnEdge() {
+        // The frame: dark on the left, bright from x = 170. The model's guess
+        // is blocky and 10 px off, at x = 160.
+        const cv::Size size(320, 240);
+        cv::Mat frame(size, CV_8UC3, cv::Scalar(30, 30, 30));
+        frame(cv::Rect(170, 0, 150, 240)).setTo(cv::Scalar(220, 220, 220));
+        cv::Mat probability(24, 32, CV_32F, cv::Scalar(0.0f));
+        probability(cv::Rect(16, 0, 16, 24)).setTo(1.0f);
+        const cv::Mat plain = effects::shapeMask(probability, size, false);
+        const cv::Mat snapped = effects::shapeMask(probability, size, false, 0.5f, frame);
+        // Half way between the guess and the edge: the plain mask is already
+        // over half there, the snapped one holds back to the real edge.
+        QVERIFY(plain.at<float>(120, 165) > 0.4f);
+        QVERIFY2(snapped.at<float>(120, 165) < plain.at<float>(120, 165) - 0.1f, "the edge didn't move towards the frame's");
+        QVERIFY(snapped.at<float>(120, 200) > 0.95f);
+        QVERIFY(snapped.at<float>(120, 100) < 0.05f);
+    }
+
+    void theRealModelFindsAPerson() {
+        QFile file(QFINDTESTDATA("../models/selfie_segmentation_landscape.tflite"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray bytes = file.readAll();
+        Segmenter segmenter;
+        std::string error;
+        QVERIFY2(segmenter.load(std::vector<uchar>(bytes.begin(), bytes.end()), &error), error.c_str());
+        // Not a photo, so only the shape of the answer is checked.
+        cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(200, 190, 180));
+        const cv::Mat p = segmenter.run(frame);
+        QCOMPARE(p.size(), cv::Size(256, 144));
+        QCOMPARE(p.type(), CV_32F);
+        double lo, hi;
+        cv::minMaxLoc(p, &lo, &hi);
+        QVERIFY(lo >= 0 && hi <= 1);
+    }
+
+    void theEdgeIsDrawnOnTheFrameItWasFoundIn() {
+        // Bright frames are you, dark ones are the room. Shown on a grey
+        // picture: a bright frame shows itself (220), a dark one the
+        // picture (128). A dark frame with a bright frame's mask (40)
+        // would be the edge trailing a frame behind.
+        QTemporaryDir dir;
+        const QString grey = dir.filePath("grey.png");
+        QVERIFY(cv::imwrite(grey.toStdString(), cv::Mat(240, 320, CV_8UC3, cv::Scalar::all(128))));
+        Settings s;
+        s.effect = Settings::Picture;
+        s.picture = grey;
+        s.autoAway = false;
+        Rig rig = makeRig(s);
+        rig.camera->mode = FakeCamera::Blink;
+        rig.masker->brightIsPerson = true;
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        int trailing = 0, shown = 0;
+        for (int i = 0; i < 60; ++i) {
+            const int v = rig.sink->lastFrame().at<cv::Vec3b>(120, 160)[0];
+            ++shown;
+            if (v < 80)
+                ++trailing;
+            QTest::qWait(15);
+        }
+        QVERIFY2(trailing == 0, qPrintable(QStringLiteral("%1 of %2 frames had the edge a frame behind").arg(trailing).arg(shown)));
+    }
+
+    void aFlickeringModelGivesASteadyEdge() {
+        // The camera sees nothing move, but the model's edge jumps 3 of its
+        // columns (15 px here) every frame. You (60) against a picture
+        // (128): unsteadied, a pixel in that band swings by about 68.
+        QTemporaryDir dir;
+        const QString grey = dir.filePath("grey.png");
+        QVERIFY(cv::imwrite(grey.toStdString(), cv::Mat(240, 320, CV_8UC3, cv::Scalar::all(128))));
+        Settings s;
+        s.effect = Settings::Picture;
+        s.picture = grey;
+        s.autoAway = false;
+        Rig rig = makeRig(s);
+        rig.camera->mode = FakeCamera::Flat;
+        rig.masker->jitter = true;
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        QTest::qWait(2000);  // settled: the steadying takes about a second
+        int lo = 255, hi = 0;
+        for (int i = 0; i < 30; ++i) {
+            const int v = rig.sink->lastFrame().at<cv::Vec3b>(120, 97)[0];
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+            QTest::qWait(20);
+        }
+        QVERIFY2(hi - lo < 25, qPrintable(QStringLiteral("the edge swings %1..%2").arg(lo).arg(hi)));
+    }
+
+    void tuningDoesWhatItSays() {
+        const cv::Mat grey(60, 80, CV_8UC3, cv::Scalar(100, 100, 100));
+        cv::Mat a = grey.clone();
+        effects::tune(a, {});
+        QCOMPARE(cv::norm(a, grey, cv::NORM_INF), 0.0);  // neutral: untouched
+        effects::Tuning t;
+        t.brightness = 50;
+        a = grey.clone();
+        effects::tune(a, t);
+        QVERIFY(cv::mean(a)[0] > 120);
+        t = {};
+        t.warmth = 80;
+        a = grey.clone();
+        effects::tune(a, t);
+        QVERIFY(a.at<cv::Vec3b>(0, 0)[2] > a.at<cv::Vec3b>(0, 0)[0] + 15);  // redder than blue
+        t = {};
+        t.shadows = 100;
+        a = cv::Mat(60, 80, CV_8UC3, cv::Scalar(30, 30, 30));
+        effects::tune(a, t);
+        QVERIFY(a.at<cv::Vec3b>(0, 0)[1] > 45);
+        t = {};
+        t.saturation = -100;
+        a = cv::Mat(60, 80, CV_8UC3, cv::Scalar(200, 50, 50));
+        effects::tune(a, t);
+        const cv::Vec3b px = a.at<cv::Vec3b>(0, 0);
+        QVERIFY(std::abs(px[0] - px[2]) <= 2);  // grey
+        // The anti-flicker's gain alone.
+        a = grey.clone();
+        effects::tune(a, {}, 1.05f);
+        QCOMPARE(int(a.at<cv::Vec3b>(0, 0)[0]), 105);
+    }
+
+    void tuningSettingsAreChecked() {
+        Settings s;
+        QVERIFY(s.set("brightness", "40").isEmpty());
+        QVERIFY(!s.set("sharpness", "-5").isEmpty());
+        QVERIFY(!s.set("warmth", "101").isEmpty());
+        QVERIFY(s.set("flicker", "50Hz").isEmpty());
+        QCOMPARE(s.flicker, QStringLiteral("50"));
+        QVERIFY(!s.set("flicker", "55").isEmpty());
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+        QVERIFY(s.set("tuning", "reset").isEmpty());
+        QCOMPARE(s.brightness, 0);
+        QJsonObject bad = s.toJson();
+        bad["contrast"] = 900;
+        bad["flicker"] = "always";
+        QCOMPARE(Settings::fromJson(bad).contrast, 100);
+        QCOMPARE(Settings::fromJson(bad).flicker, QStringLiteral("off"));
+    }
+
+    void presetsSetTheLookAndAreRecognised() {
+        Settings s;
+        QCOMPARE(s.preset(), QStringLiteral("natural"));
+        QVERIFY(s.set("preset", "lowlight").isEmpty());
+        QCOMPARE(s.preset(), QStringLiteral("lowlight"));
+        QVERIFY(s.autoLight && s.denoise > 0 && s.shadows > 0);
+        QCOMPARE(s.toJson().value("preset").toString(), QStringLiteral("lowlight"));
+        QVERIFY(s.set("warmth", "3").isEmpty());
+        QVERIFY(s.preset().isEmpty());  // a custom mix now
+        QVERIFY(!s.set("preset", "sepia").isEmpty());
+        QVERIFY(s.set("tuning", "reset").isEmpty());
+        QCOMPARE(s.preset(), QStringLiteral("natural"));
+        QVERIFY(s.set("steadiness", "reset").isEmpty());
+        QCOMPARE(s.steadiness, 50);
+        QVERIFY(!s.set("edgeTightness", "80").isEmpty());
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+    }
+
+    void noiseReductionCalmsStillAreasAndKeepsMotion() {
+        const cv::Mat clean(120, 160, CV_8UC3, cv::Scalar(100, 100, 100));
+        effects::Denoiser denoiser;
+        cv::Mat out;
+        double rawNoise = 0, smoothed = 0;
+        for (int i = 0; i < 20; ++i) {
+            cv::Mat noise(clean.size(), CV_16SC3), noisy;
+            cv::randn(noise, cv::Scalar::all(0), cv::Scalar::all(6));
+            clean.convertTo(noisy, CV_16SC3);
+            noisy += noise;
+            noisy.convertTo(noisy, CV_8UC3);
+            rawNoise = cv::norm(noisy, clean, cv::NORM_L2) / std::sqrt(double(clean.total()));
+            out = noisy.clone();
+            denoiser.apply(out, 80);
+            smoothed = cv::norm(out, clean, cv::NORM_L2) / std::sqrt(double(clean.total()));
+        }
+        QVERIFY2(smoothed < rawNoise * 0.7, qPrintable(QStringLiteral("%1 vs %2").arg(smoothed).arg(rawNoise)));
+        // Something moves in: it shows at once, with no ghost of before.
+        cv::Mat moved = clean.clone();
+        moved(cv::Rect(40, 30, 60, 60)).setTo(cv::Scalar(250, 250, 250));
+        cv::Mat shown = moved.clone();
+        denoiser.apply(shown, 80);
+        QVERIFY(shown.at<cv::Vec3b>(60, 70)[0] > 240);
+    }
+
+    void tighterEdgesAndADimmerBackground() {
+        cv::Mat probability(24, 32, CV_32F, cv::Scalar(0.0f));
+        cv::circle(probability, {16, 12}, 8, cv::Scalar(1.0f), cv::FILLED);
+        cv::GaussianBlur(probability, probability, {0, 0}, 2);
+        const cv::Size size(320, 240);
+        const cv::Mat guide(size, CV_8UC3, cv::Scalar(120, 120, 120));
+        const double loose = cv::sum(effects::shapeMask(probability, size, false, 0.5f, guide, -0.4f))[0];
+        const double normal = cv::sum(effects::shapeMask(probability, size, false, 0.5f, guide, 0))[0];
+        const double tight = cv::sum(effects::shapeMask(probability, size, false, 0.5f, guide, 0.4f))[0];
+        QVERIFY(loose > normal * 1.05 && tight < normal * 0.95);
+
+        Settings s;
+        s.dimBackground = 80;
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        // The fake room is light grey (200); dimmed, its edge is far darker.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.sink->lastFrame().at<cv::Vec3b>(120, 10)[0] < 120, 2000);
+    }
+
+    void antiFlickerOpensTheCameraAtAMainsFriendlyRate() {
+        Settings s;
+        s.effect = Settings::Off;
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().camera, QStringLiteral("live"), 2000);
+        QCOMPARE(rig.camera->fps.load(), 30);
+        s.flicker = "50";
+        rig.engine->setSettings(s);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.camera->fps.load(), 25, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().camera, QStringLiteral("live"), 2000);
+        s.flicker = "60";
+        rig.engine->setSettings(s);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.camera->fps.load(), 30, 2000);
     }
 
     // --- the host and its socket ----------------------------------------

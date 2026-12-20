@@ -1,11 +1,13 @@
 #include "backend.h"
 
+#include "backdrop.h"
 #include "status.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QProcess>
 #include <QTimer>
+#include <QUrl>
 
 Backend::Backend(const QString &socketPath, QObject *parent) : QObject(parent), m_client(socketPath) {
     connect(&m_client, &ControlClient::message, this, &Backend::onMessage);
@@ -83,6 +85,22 @@ void Backend::set(const QString &key, const QVariant &value) {
 
 void Backend::say(const QString &status) {
     set(QStringLiteral("status"), status);
+}
+
+void Backend::screen(const QString &action) {
+    m_client.send({{"cmd", "screen"}, {"action", action}});
+}
+
+void Backend::addBackground(int slot, const QString &file) {
+    m_client.send({{"cmd", "background"}, {"action", "add"}, {"slot", slot}, {"path", file}});
+}
+
+void Backend::clearBackground(int slot) {
+    m_client.send({{"cmd", "background"}, {"action", "clear"}, {"slot", slot}});
+}
+
+QString Backend::thumbUrl(const QString &path) const {
+    return path.isEmpty() ? QString() : QUrl::fromLocalFile(backdrop::thumbPath(path)).toString();
 }
 
 void Backend::startEngine() {

@@ -1,8 +1,11 @@
 #include "engine.h"
 
+#include "backdrop.h"
 #include "card.h"
 #include "effects.h"
+#include "layout.h"
 #include "overlay.h"
+#include "screen.h"
 #include "status.h"
 
 #include <QCoreApplication>
@@ -24,6 +27,8 @@ QJsonObject EngineState::toJson() const {
         {"outputDetail", outputDetail},
         {"outputDevice", outputDevice},
         {"pipewire", pipewire},
+        {"screen", screen},
+        {"screenDetail", screenDetail},
         {"level", level},
         {"readers", QJsonArray::fromStringList(readers)},
         {"fps", fps},
@@ -42,6 +47,8 @@ EngineState EngineState::fromJson(const QJsonObject &json) {
     s.outputDetail = json.value("outputDetail").toString();
     s.outputDevice = json.value("outputDevice").toString();
     s.pipewire = json.value("pipewire").toString();
+    s.screen = json.value("screen").toString(s.screen);
+    s.screenDetail = json.value("screenDetail").toString();
     s.level = json.value("level").toString(s.level);
     for (const QJsonValue &v : json.value("readers").toArray())
         s.readers << v.toString();
@@ -131,6 +138,10 @@ template <typename F> void Engine::updateState(F change) {
         emit stateChanged();
 }
 
+void Engine::setScreenState(const QString &screen, const QString &detail) {
+    updateState([&](EngineState &s) { s.screen = screen; s.screenDetail = detail; });
+}
+
 cv::Mat Engine::snapshot(int timeoutMs) {
     std::unique_lock lock(m_lock);
     m_snapshot.release();
@@ -149,6 +160,18 @@ void Engine::captureLoop() {
     Clock::time_point lastTry{};
     Clock::time_point lastFrame{};
     cv::Mat bgr;
+    // Anti-flicker: the camera runs at a rate the mains divides into (25 for
+    // 50 Hz lights, 30 for 60 Hz), so lights flicker the same way in every
+    // frame; what still pulses is evened out against a slow average.
+    int openedFps = 0;
+    float averageLuma = 0;
+    // Auto light: the middle of the picture brought towards a mid level,
+    // slowly, so it follows the room and not every gesture.
+    float autoGain = 1.0f, centreLuma = 0;
+    effects::Denoiser denoiser;
+    auto cameraFps = [this](const Settings &s) {
+        return s.flicker == QLatin1String("50") ? 25 : s.flicker == QLatin1String("60") ? 30 : m_fps;
+    };
 
     auto waitFor = [&](std::chrono::milliseconds ms) {
         std::unique_lock lock(m_lock);
@@ -182,7 +205,10 @@ void Engine::captureLoop() {
                     s.camera = QStringLiteral("starting");
             });
             QString error;
-            if (!source.open(m_size, m_fps, &error)) {
+            openedFps = cameraFps(settings());
+            averageLuma = 0;
+            denoiser.reset();
+            if (!source.open(m_size, openedFps, &error)) {
                 updateState([&](EngineState &s) {
                     s.camera = error == QLatin1String("missing") || error == QLatin1String("busy") ? error : QStringLiteral("failed");
                     s.cameraDetail = error;
@@ -197,8 +223,38 @@ void Engine::captureLoop() {
         case FrameSource::Grab::Frame: {
             if (bgr.size() != m_size)
                 bgr = effects::coverFit(bgr, m_size);
-            if (settings().mirror)
+            const Settings now = settings();
+            if (now.mirror)
                 cv::flip(bgr, bgr, 1);
+            float gain = 1.0f;
+            if (now.flicker != QLatin1String("off")) {
+                const float luma = std::max(1.0f, effects::meanLuma(bgr));
+                // About a third of a second: slow enough to keep real light
+                // changes, fast enough to settle after one.
+                averageLuma = averageLuma == 0 ? luma : averageLuma * 0.88f + luma * 0.12f;
+                gain = std::clamp(averageLuma / luma, 0.92f, 1.08f);
+            }
+            if (now.autoLight) {
+                const float luma = std::max(4.0f, effects::meanLuma(bgr, true));
+                centreLuma = centreLuma == 0 ? luma : centreLuma * 0.95f + luma * 0.05f;
+                const float want = std::clamp(118.0f / centreLuma, 0.7f, 1.9f);
+                autoGain = autoGain * 0.9f + want * 0.1f;
+                gain *= autoGain;
+            } else {
+                autoGain = 1.0f;
+                centreLuma = 0;
+            }
+            // Before the tuning: sharpening grain first would only make
+            // more of it to smooth away.
+            denoiser.apply(bgr, now.denoise);
+            effects::Tuning tuning;
+            tuning.brightness = now.brightness;
+            tuning.contrast = now.contrast;
+            tuning.saturation = now.saturation;
+            tuning.warmth = now.warmth;
+            tuning.sharpness = now.sharpness;
+            tuning.shadows = now.shadows;
+            effects::tune(bgr, tuning, gain);
             lastFrame = Clock::now();
             {
                 // The output and the mask copy the frame out under this lock,
@@ -211,6 +267,12 @@ void Engine::captureLoop() {
             }
             m_wake.notify_all();
             updateState([](EngineState &s) { s.camera = QStringLiteral("live"); s.cameraDetail.clear(); });
+            if (cameraFps(now) != openedFps) {
+                // Anti-flicker changed: open again at the rate it needs.
+                qInfo() << "camera rate" << openedFps << "->" << cameraFps(now);
+                source.close();
+                lastTry = {};
+            }
             break;
         }
         case FrameSource::Grab::Timeout: {
@@ -240,7 +302,7 @@ void Engine::captureLoop() {
 void Engine::maskLoop() {
     Masker *masker = m_parts.masker.get();
     long seen = -1;
-    cv::Mat frame, smoothed;
+    cv::Mat frame, smoothed, change, weight, gray, lastGray;
     Clock::time_point lastRun{};
     int failures = 0;
     double averageMs = 0;
@@ -276,6 +338,13 @@ void Engine::maskLoop() {
             probability = masker->run(frame);
             if (probability.empty())
                 error = QStringLiteral("the model returned nothing");
+            else {
+                // The picture at the mask's size, to see where it moved.
+                std::swap(lastGray, gray);
+                cv::Mat small;
+                cv::resize(frame, small, probability.size(), 0, 0, cv::INTER_AREA);
+                cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+            }
         } catch (const std::exception &e) {
             error = QString::fromLocal8Bit(e.what());
         } catch (...) {
@@ -303,10 +372,27 @@ void Engine::maskLoop() {
         if (smoothed.empty() || smoothed.size() != probability.size() || sinceLast > 1.0) {
             smoothed = probability.clone();
         } else {
-            // The smoothing has the same time constant however often the
-            // model runs: 0.6 kept per 1/15 s.
-            const double keep = std::pow(0.6, sinceLast * 15.0);
-            cv::addWeighted(smoothed, keep, probability, 1.0 - keep, 0, smoothed);
+            // Smoothing per pixel, by whether the picture moved there. Where
+            // the camera saw no change, a change in the mask is the model
+            // flickering, and is held steady; where the picture moved, it's
+            // you, and the new edge goes straight through, so it never
+            // trails behind. The same time constant however often it runs.
+            // Kept per 1/30 s where still: 0.85 to 0.98 by steadiness. Strong,
+            // since it never slows a moving edge, and the cutout's firm edge
+            // would magnify any shimmer left.
+            const double base = 0.85 + 0.0013 * settings().steadiness;
+            const float keep = float(std::pow(base, sinceLast * 30.0));
+            if (lastGray.size() == gray.size()) {
+                cv::absdiff(gray, lastGray, change);
+                cv::GaussianBlur(change, change, cv::Size(5, 5), 0);
+                // Still below 3 levels of change (camera grain), moving
+                // from 12: held by `keep` where still, not at all moving.
+                change.convertTo(weight, CV_32F, -keep / 9.0, keep * 12.0f / 9.0f);
+                cv::min(cv::max(weight, 0.0f), keep, weight);
+            } else {
+                weight = cv::Mat(probability.size(), CV_32F, cv::Scalar(keep));
+            }
+            smoothed = smoothed.mul(weight) + probability.mul(1.0f - weight);
         }
         lastRun = started;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
@@ -315,6 +401,10 @@ void Engine::maskLoop() {
             std::lock_guard lock(m_lock);
             smoothed.copyTo(m_maskProb);
             m_maskAt = Clock::now();
+            // `frame` is this loop's own copy; swapped in, it is never
+            // touched again here (the next copy goes to the old buffer).
+            std::swap(m_maskFrame, frame);
+            m_maskFrameSeq = seen;
         }
         m_maskMs = int(std::lround(averageMs));
     }
@@ -331,10 +421,17 @@ void Engine::outputLoop() {
     Clock::time_point lastReader{};
     Settings settings;
     bool firstSettings = true;
-    QString pictureLoaded;
+    // The background: a picture, or a video loop playing on its own thread.
+    Backdrop backdrop(m_size);
+    bool backdropTried = false;
     cv::Mat picture;
+    long pictureSeq = -1, composedPictureSeq = -1;
 
     cv::Mat frame, probability, mask, background, out, cardFrame;
+    // The shared screen's newest frame, and the camera composed for it.
+    cv::Mat screenFrame, cameraOut;
+    long screenSeq = -1, composedScreenSeq = -1;
+    bool screenShown = false, composedScreenShown = false;
     long seenSeq = -1, composedSeq = -1;
     Clock::time_point frameAt{}, maskAt{}, composedMaskAt{};
     ladder::Level lastLevel = ladder::Level::Card;
@@ -347,6 +444,26 @@ void Engine::outputLoop() {
     QString tagKey, awayKey, composedOverlayKey;
     Clock::time_point personSeenAt = Clock::now(), awaySince{};
     bool away = false;
+
+    // Animations: what the picture glides between. Each runs on its own
+    // clock, from wherever it was when its target changed, so a change in
+    // the middle of another never jumps.
+    using Ms = std::chrono::duration<float, std::milli>;
+    constexpr float kMoveMs = 450, kTagMs = 300, kAwayMs = 500;
+    auto progress = [](Clock::time_point since, Clock::time_point now, float ms) {
+        return since == Clock::time_point{} ? 1.0f : std::min(1.0f, Ms(now - since).count() / ms);
+    };
+    layout::Geometry geomFrom, geomTo;
+    bool geomSet = false;
+    Clock::time_point geomAt{};
+    cv::Mat lastScreen;  // kept while the screen glides out
+    overlay::Layer tagBefore;
+    QString tagIdentity;
+    Clock::time_point tagAt{};
+    float awayFrom = 0, awayTo = 0;
+    Clock::time_point awayAt{};
+    cv::Mat awayFrame;
+    bool lastAnimating = false;
 
     int framesThisSecond = 0;
     auto statsAt = Clock::now();
@@ -376,26 +493,43 @@ void Engine::outputLoop() {
             lastReader = now;
         const bool wanted = m_hold || !readers.isEmpty()
                             || (lastReader != Clock::time_point{} && now - lastReader < std::chrono::milliseconds(m_timing.lingerMs));
-        if (wanted != m_cameraWanted) {
-            m_cameraWanted = wanted;
-            m_wake.notify_all();
-        }
         updateState([&](EngineState &s) { s.readers = readers; });
 
         const Settings latest = this->settings();
         const bool settingsChanged = firstSettings || !(latest == settings);
         settings = latest;
         firstSettings = false;
-        if (settings.picture != pictureLoaded) {
-            pictureLoaded = settings.picture;
-            picture.release();
-            if (!pictureLoaded.isEmpty()) {
-                const cv::Mat image = cv::imread(pictureLoaded.toStdString(), cv::IMREAD_COLOR);
-                if (!image.empty())
-                    picture = effects::coverFit(image, m_size);
-                else
-                    qWarning().noquote() << "can't read the picture" << pictureLoaded;
+
+        // --- the shared screen: its newest frame, when the layout shows it
+        // and a stream is running. Without one the camera fills the picture
+        // as usual, so a dropped share never goes black.
+        const layout::Kind kind = layout::fromName(settings.layout);
+        bool screenLive = false;
+        if (m_screen) {
+            m_screen->wanted = wanted && kind != layout::Kind::Camera;
+            std::lock_guard lock(m_screen->lock);
+            screenLive = m_screen->live && kind != layout::Kind::Camera;
+            if (!screenLive) {
+                screenFrame.release();
+                screenSeq = -1;
+            } else if (m_screen->seq != screenSeq && !m_screen->frame.empty()) {
+                m_screen->frame.copyTo(screenFrame);
+                screenSeq = m_screen->seq;
             }
+        }
+        screenShown = screenLive && !screenFrame.empty();
+        // The screen alone needs no camera: it is let go, as in standby.
+        const bool cameraNeeded = wanted && !(screenLive && !layout::usesCamera(kind));
+        if (cameraNeeded != m_cameraWanted) {
+            m_cameraWanted = cameraNeeded;
+            m_wake.notify_all();
+        }
+        if (settings.picture != backdrop.path() || !backdropTried) {
+            backdropTried = true;
+            picture.release();
+            pictureSeq = -1;
+            if (!backdrop.open(settings.picture))
+                qWarning().noquote() << "can't read the background" << settings.picture;
         }
 
         bool maskBroken;
@@ -406,8 +540,15 @@ void Engine::outputLoop() {
         const bool effectOn = settings.effect != Settings::Off;
         // With the effect off the model still runs, slowly, to notice you
         // leaving, when the away card is on.
-        const bool maskOn = wanted && maskUsable && !maskBroken && (effectOn || settings.autoAway);
+        const bool maskOn = cameraNeeded && maskUsable && !maskBroken && (effectOn || settings.autoAway);
         m_maskHz = effectOn ? m_timing.maskHz : m_timing.presenceHz;
+        // A loop plays only while it's behind you in a picture someone sees.
+        const bool pictureOn = settings.effect == Settings::Picture;
+        backdrop.setActive(cameraNeeded && pictureOn);
+        if (!pictureOn || !backdrop.latest(picture, &pictureSeq)) {
+            picture.release();
+            pictureSeq = -1;
+        }
         if (maskOn != m_maskWanted) {
             m_maskWanted = maskOn;
             m_wake.notify_all();
@@ -441,7 +582,18 @@ void Engine::outputLoop() {
         QString cameraState;
         {
             std::lock_guard lock(m_lock);
-            if (m_frameSeq != seenSeq && !m_frame.empty() && m_frameAt != Clock::time_point{}) {
+            // With an effect on, show the frame the newest mask was made
+            // from, while it is the newest frame or one behind: the edge
+            // then sits exactly on you, for at most a frame of delay,
+            // instead of trailing your movement. Never a step back in time.
+            const bool paired = effectOn && m_maskWanted && m_maskFrameSeq >= 0 && !m_maskFrame.empty()
+                                && m_maskFrameSeq >= m_frameSeq - 1 && m_maskFrameSeq >= seenSeq;
+            if (paired) {
+                if (m_maskFrameSeq != seenSeq) {
+                    m_maskFrame.copyTo(frame);
+                    seenSeq = m_maskFrameSeq;
+                }
+            } else if (m_frameSeq != seenSeq && !m_frame.empty() && m_frameAt != Clock::time_point{}) {
                 m_frame.copyTo(frame);
                 seenSeq = m_frameSeq;
             }
@@ -472,9 +624,11 @@ void Engine::outputLoop() {
         const bool maskFresh = maskOn && in.maskAgeMs >= 0 && in.maskAgeMs <= ladder::maskStaleMs;
         if (!maskFresh)
             personSeenAt = now;
-        const bool nowAway = level != ladder::Level::Card
+        // While a screen is shown, only a chosen "Be right back" covers it:
+        // stepping out of the bubble mid-demo isn't leaving.
+        const bool nowAway = (level != ladder::Level::Card || screenShown)
                              && (status::isAway(settings)
-                                 || (settings.autoAway && now - personSeenAt > std::chrono::milliseconds(m_timing.awayMs)));
+                                 || (!screenShown && settings.autoAway && now - personSeenAt > std::chrono::milliseconds(m_timing.awayMs)));
         if (nowAway && !away)
             awaySince = status::isAway(settings) ? now : personSeenAt;
         away = nowAway;
@@ -484,6 +638,16 @@ void Engine::outputLoop() {
             QMutexLocker lock(&m_settingsLock);
             accent = m_accent;
         }
+        // The away card fades in and out.
+        auto awayNow = [&] { return awayFrom + (awayTo - awayFrom) * layout::ease(progress(awayAt, now, kAwayMs)); };
+        if ((away ? 1.0f : 0.0f) != awayTo) {
+            awayFrom = awayNow();
+            awayTo = away ? 1.0f : 0.0f;
+            awayAt = now;
+        }
+        const float awayMix = awayNow();
+        const bool awayMoving = progress(awayAt, now, kAwayMs) < 1.0f;
+
         QString overlayKey;
         if (away) {
             const QString title = status::awayTitle(settings);
@@ -494,16 +658,33 @@ void Engine::outputLoop() {
                 awayLayer = overlay::away(title, detail, m_size, settings.flipText, settings.statusSize / 100.0);
             }
             overlayKey = QStringLiteral("away|") + awayKey;
-        } else {
+        }
+        {
             const QString text = status::line(settings, wallNow);
             const QString key = text + '|' + settings.statusStyle + '|' + settings.statusCorner + '|' + (settings.flipText ? "f" : "") + accent.name() + QString::number(settings.statusSize);
+            // A new status, look or place fades the tag across; the
+            // countdown's digits just change.
+            const QString identity = settings.status + '|' + settings.statusText + '|' + settings.statusStyle + '|' + settings.statusCorner + '|'
+                                     + (settings.flipText ? "f" : "") + QString::number(settings.statusSize)
+                                     + (settings.focusEndsAt > wallNow ? "|focus" : "") + (text.isEmpty() ? "|none" : "");
+            if (identity != tagIdentity) {
+                if (!tagIdentity.isNull()) {
+                    tagBefore = tagLayer;
+                    tagAt = now;
+                }
+                tagIdentity = identity;
+            }
             if (key != tagKey) {
                 tagKey = key;
                 tagLayer = overlay::tag(text, overlay::styleFromName(settings.statusStyle), overlay::cornerFromName(settings.statusCorner),
                                         m_size, accent, settings.flipText, settings.statusSize / 100.0);
             }
-            overlayKey = tagKey;
+            if (!away)
+                overlayKey = tagKey;
         }
+        const bool tagMoving = progress(tagAt, now, kTagMs) < 1.0f;
+        if (!tagMoving)
+            tagBefore = {};
 
         if (level == ladder::Level::Card) {
             QString title, detail;
@@ -528,49 +709,116 @@ void Engine::outputLoop() {
             }
         }
 
+        // --- the layout: which one shows, and where it is on its way there.
+        // With no camera picture yet the screen takes its space; with no
+        // screen, the camera fills the frame.
+        const layout::Kind shownKind = !screenShown ? layout::Kind::Camera
+                                       : kind == layout::Kind::Screen || level == ladder::Level::Card ? layout::Kind::Screen
+                                                                                                       : kind;
+        // The bubble never sits under the status: in the same corner, it
+        // moves to the other side.
+        overlay::Corner corner = overlay::cornerFromName(settings.bubbleCorner);
+        if (corner == overlay::cornerFromName(settings.statusCorner) && !status::line(settings, wallNow).isEmpty())
+            corner = corner == overlay::Corner::TopLeft      ? overlay::Corner::TopRight
+                     : corner == overlay::Corner::TopRight   ? overlay::Corner::TopLeft
+                     : corner == overlay::Corner::BottomLeft ? overlay::Corner::BottomRight
+                                                             : overlay::Corner::BottomLeft;
+        const layout::Geometry target = layout::geometry(shownKind, corner, settings.bubbleSize, m_size);
+        auto geomNow = [&] { return layout::mix(geomFrom, geomTo, layout::ease(progress(geomAt, now, kMoveMs))); };
+        if (!geomSet) {
+            geomFrom = geomTo = target;
+            geomSet = true;
+        } else if (!(target == geomTo)) {
+            geomFrom = geomNow();
+            geomTo = target;
+            geomAt = now;
+        }
+        const layout::Geometry geom = geomNow();
+        const bool moving = progress(geomAt, now, kMoveMs) < 1.0f;
+        if (screenShown)
+            lastScreen = screenFrame;
+        else if (!moving)
+            lastScreen.release();
+        const bool useLayout = moving || shownKind != layout::Kind::Camera;
+        const bool animating = moving || tagMoving || awayMoving;
+
         // Compose only when something changed; otherwise the last frame goes
         // out again without being converted. A camera slower than the clock
         // costs nothing extra.
         const bool changed = out.empty() || settingsChanged || level != lastLevel || overlayKey != composedOverlayKey
+                             || animating || lastAnimating
+                             || screenShown != composedScreenShown || (screenShown && screenSeq != composedScreenSeq)
                              || (level == ladder::Level::Card ? cardKey != composedCardKey
-                                                              : seenSeq != composedSeq || (level == ladder::Level::Effects && maskAt != composedMaskAt));
+                                                              : seenSeq != composedSeq
+                                                                    || (level == ladder::Level::Effects && (maskAt != composedMaskAt || pictureSeq != composedPictureSeq)));
         // Composed even with no virtual camera to write to, so the preview
         // and snapshots work while it's being set up.
         if (changed) {
-            // While away the effect is never seen; skip composing it.
-            if (!away || level == ladder::Level::Card) switch (level) {
-            case ladder::Level::Effects: {
-                const bool usePicture = settings.effect == Settings::Picture && !picture.empty();
-                mask = effects::shapeMask(probability, m_size, usePicture);
-                if (usePicture)
-                    background = picture;
-                else
-                    effects::blurBackground(frame, settings.blur, background);
-                effects::composite(frame, background, mask, out);
-                break;
-            }
-            case ladder::Level::Softened:
-                effects::blurBackground(frame, std::max(settings.blur, 40), out);
-                break;
-            case ladder::Level::Passthrough:
-                // A copy: the status is drawn into `out`, and `frame` may be
-                // composed again.
-                frame.copyTo(out);
-                break;
-            case ladder::Level::Card:
-                cardFrame.copyTo(out);
-                break;
-            }
-            if (level != ladder::Level::Card) {
-                if (away) {
-                    // The room and you both blurred and dimmed, the card's
-                    // words over them: clearly "not here", still alive.
-                    effects::blurBackground(frame, 60, out);
-                    out.convertTo(out, -1, 0.5, 0);
-                    overlay::blend(out, awayLayer);
-                } else {
-                    overlay::blend(out, tagLayer);
+            // With a layout, the camera is composed on its own first, then
+            // placed with the screen.
+            cv::Mat &cam = useLayout ? cameraOut : out;
+            const bool cameraShown = !useLayout || geom.cameraAlpha > 0.004f;
+            const bool fullyAway = awayMix >= 1.0f && level != ladder::Level::Card;
+            if (cameraShown) {
+                // While away the effect is never seen; skip composing it.
+                if (fullyAway) {
+                    frame.copyTo(cam);
+                } else switch (level) {
+                case ladder::Level::Effects: {
+                    const bool usePicture = settings.effect == Settings::Picture && !picture.empty();
+                    mask = effects::shapeMask(probability, m_size, usePicture, 0.5f, frame, settings.edgeTightness / 100.0f);
+                    if (usePicture)
+                        background = picture;
+                    else
+                        effects::blurBackground(frame, settings.blur, background);
+                    if (settings.dimBackground > 0) {
+                        // A copy for a picture: `picture` is reused every frame.
+                        cv::Mat dimmed;
+                        background.convertTo(dimmed, -1, 1.0 - settings.dimBackground * 0.0065, 0);
+                        background = dimmed;
+                    }
+                    effects::composite(frame, background, mask, cam);
+                    effects::lightWrap(cam, background, mask, usePicture ? 0.3f : 0.2f);
+                    break;
                 }
+                case ladder::Level::Softened:
+                    effects::blurBackground(frame, std::max(settings.blur, 40), cam);
+                    break;
+                case ladder::Level::Passthrough:
+                    // A copy: the status is drawn into `out`, and `frame` may
+                    // be composed again.
+                    frame.copyTo(cam);
+                    break;
+                case ladder::Level::Card:
+                    cardFrame.copyTo(cam);
+                    break;
+                }
+            }
+            if (useLayout)
+                layout::draw(geom, screenShown ? screenFrame : lastScreen, cameraShown ? cameraOut : cv::Mat(), m_size, out);
+
+            if (level != ladder::Level::Card || screenShown || moving) {
+                // The room and you both blurred and dimmed, the card's words
+                // over them: clearly "not here", still alive.
+                if (awayMix > 0.004f) {
+                    effects::blurBackground(out, 60, awayFrame);
+                    awayFrame.convertTo(awayFrame, -1, 0.5, 0);
+                    overlay::blend(awayFrame, awayLayer);
+                }
+                if (awayMix < 0.996f) {
+                    // The tag fades across, sliding in from its edge when it
+                    // appears and out to it when it goes.
+                    const float t = layout::ease(progress(tagAt, now, kTagMs));
+                    const bool bottom = settings.statusCorner.startsWith(QLatin1String("bottom"));
+                    const int slide = (bottom ? 1 : -1) * std::max(6, m_size.height / 24);
+                    const bool appearing = tagBefore.empty(), going = tagLayer.empty();
+                    overlay::blend(out, tagBefore, 1.0f - t, {0, going ? int(std::lround(t * slide)) : 0});
+                    overlay::blend(out, tagLayer, t, {0, appearing ? int(std::lround((1.0f - t) * slide)) : 0});
+                }
+                if (awayMix >= 0.996f)
+                    std::swap(out, awayFrame);
+                else if (awayMix > 0.004f)
+                    cv::addWeighted(awayFrame, awayMix, out, 1.0 - awayMix, 0, out);
             }
             {
                 std::lock_guard lock(m_lock);
@@ -581,10 +829,14 @@ void Engine::outputLoop() {
             }
             composedSeq = seenSeq;
             composedMaskAt = maskAt;
+            composedPictureSeq = pictureSeq;
             composedCardKey = cardKey;
             composedOverlayKey = overlayKey;
+            composedScreenSeq = screenSeq;
+            composedScreenShown = screenShown;
+            lastAnimating = animating;
             lastLevel = level;
-            if (level != ladder::Level::Card)
+            if (level != ladder::Level::Card || screenShown)
                 ++framesThisSecond;
         }
         if (sink.isOpen()) {
@@ -604,7 +856,11 @@ void Engine::outputLoop() {
             const int maskMs = m_maskWanted ? m_maskMs.load() : 0;
             updateState([&](EngineState &s) { s.fps = fps; s.maskMs = maskMs; });
         }
-        updateState([&](EngineState &s) { s.level = away ? QStringLiteral("away") : ladder::name(level); });
+        updateState([&](EngineState &s) {
+            s.level = away ? QStringLiteral("away")
+                      : screenShown && level == ladder::Level::Card ? QStringLiteral("screen")
+                                                                     : ladder::name(level);
+        });
 
         // A fixed clock. After a hiccup it starts again from now rather than
         // writing a burst of frames to catch up.

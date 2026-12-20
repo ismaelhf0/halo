@@ -2,6 +2,7 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 // What the user chose, kept by the engine in ~/.config/halo/settings.json.
 // Every value is checked on the way in, so a hand-edited or damaged file
@@ -14,6 +15,10 @@ struct Settings {
     int lastEffect = Blur;
     int blur = 25;  // 1..100
     QString picture;
+    // The six background slots the window shows: a picture or a video
+    // loop each, or empty. Empty as a whole until the starter set is made.
+    QStringList backgrounds;
+    int background = -1;  // the slot in use, 0..5, or -1 for `picture` alone
     bool mirror = false;
 
     // The status on the feed: a preset id (see status.h), "custom" for
@@ -32,6 +37,41 @@ struct Settings {
     // When the focus countdown ends, in ms since the epoch; 0 for none.
     qint64 focusEndsAt = 0;
 
+    // A shared screen in the picture (see layout.h): "camera" for none,
+    // "screen", "bubble" (you in a round corner bubble) or "side". The
+    // engine always starts on "camera": a screen is shared only when asked.
+    QString layout = QStringLiteral("camera");
+    int bubbleSize = 30;  // the bubble's diameter, in percent of the height
+    QString bubbleCorner = QStringLiteral("bottom-right");
+    bool pointer = true;  // the mouse pointer shows on the shared screen
+    // The portal's memory of the last pick, so sharing again doesn't ask.
+    QString screenToken;
+
+    // The picture, tuned in software (the Mac's camera has no controls of
+    // its own): -100..100, 0 unchanged; sharpness and shadows 0..100.
+    int brightness = 0;
+    int contrast = 0;
+    int saturation = 0;
+    int warmth = 0;
+    int sharpness = 0;
+    int shadows = 0;
+    // Grain smoothed over time in dim light, 0..100.
+    int denoise = 0;
+    // Keeps the middle of the picture (you) evenly lit as the room changes.
+    bool autoLight = false;
+
+    // The cutout: tighter (positive) pulls the edge in, looser lets more
+    // of the room's edge show, -50..50. Steadiness: 0 follows fast moves at
+    // once, 100 keeps the edge calm. Dim: how much darker the background
+    // is drawn, 0..100.
+    int edgeTightness = 0;
+    int steadiness = 50;
+    int dimBackground = 0;
+
+    // The mains frequency, "50" or "60", to keep lights from flickering in
+    // the picture; "off" for none.
+    QString flicker = QStringLiteral("off");
+
     // Fixed for the engine's run; a change takes effect on its next start.
     int width = 1280;
     int height = 720;
@@ -49,10 +89,21 @@ struct Settings {
 
     // Sets one value by the name the CLI and the control socket use
     // ("effect", "blur", "picture", "mirror", "status", "statusStyle",
-    // "statusCorner", "flipText", "autoAway", "focus"). Returns an error
+    // "statusCorner", "flipText", "autoAway", "focus", "layout",
+    // "bubbleSize", "bubbleCorner", "pointer", "background": a slot 1..6,
+    // next or previous; "brightness", "contrast", "saturation", "warmth",
+    // "sharpness", "shadows", "flicker", "denoise", "autoLight",
+    // "edgeTightness", "steadiness", "dimBackground", "preset", and
+    // "tuning" reset). Returns an error
     // sentence, or an empty string when it was applied. `nowMs` is the wall
     // clock, for "focus".
     QString set(const QString &key, const QString &value, qint64 nowMs = 0);
+
+    // The picture presets: natural, warm, cool, studio, lowlight, vivid.
+    // Each sets the tuning, noise reduction and auto light together.
+    static QStringList presetNames();
+    // The preset the tuning matches now, or empty for a custom mix.
+    QString preset() const;
 
     static QString effectName(int effect);
     static int effectFromName(const QString &name);  // -1 if unknown

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import Halo
 
@@ -86,6 +87,21 @@ ApplicationWindow {
         backend.set("focus", minutes)
         notify(minutes === "stop" ? qsTr("Focus timer stopped") : qsTr("Focus for %1 minutes").arg(minutes))
     }
+    function isLoop(path) {
+        return /\.(mp4|webm|mov|mkv|m4v|avi|gif)$/i.test(path || "")
+    }
+    function useBackground(slot) {
+        backend.set("background", slot + 1)
+        notify(isLoop((s.backgrounds || [])[slot]) ? qsTr("Video loop %1 behind you").arg(slot + 1)
+                                                   : qsTr("Background %1 behind you").arg(slot + 1))
+    }
+    function setLayout(name) {
+        backend.set("layout", name)
+        notify(name === "camera" ? qsTr("Camera only")
+             : name === "bubble" ? qsTr("Screen with you in a bubble")
+             : name === "side" ? qsTr("Screen beside you")
+             : qsTr("Screen only, camera off"))
+    }
     function clock(ms) {
         const total = Math.ceil(ms / 1000)
         const m = Math.floor(total / 60), sec = total % 60
@@ -114,6 +130,8 @@ ApplicationWindow {
     Shortcut { sequence: "B"; enabled: !win.typing && win.live; onActivated: win.say(win.s.status === "brb" ? "off" : "brb") }
     Shortcut { sequence: "0"; enabled: !win.typing && win.live; onActivated: win.say("off") }
     Shortcut { sequence: "P"; enabled: !win.typing && win.live; onActivated: win.focusFor(win.focusLeft > 0 ? "stop" : "25") }
+    Shortcut { sequence: "D"; enabled: !win.typing && win.live; onActivated: win.setLayout(win.s.layout && win.s.layout !== "camera" ? "camera" : "bubble") }
+    Shortcut { sequence: "G"; enabled: !win.typing && win.live; onActivated: { backend.set("background", "next"); win.notify(qsTr("Next background")) } }
     Shortcut { sequence: "T"; enabled: !win.typing && win.live; onActivated: ownWords.forceActiveFocus() }
     Shortcut { sequence: "Escape"; enabled: win.typing; onActivated: ownWords.focus = false }
 
@@ -143,11 +161,12 @@ ApplicationWindow {
                         StatusTag {
                             objectName: "engineState"
                             dot: !win.live ? (theme.colors.red || "#e06c75")
-                               : win.st.camera === "live" ? (theme.colors.green || "#98c379")
+                               : win.st.camera === "live" || win.st.screen === "live" ? (theme.colors.green || "#98c379")
                                : win.st.camera === "busy" || win.st.camera === "stalled" ? (theme.colors.yellow || "#e5c07b")
                                : win.muted
                             text: !win.live ? qsTr("engine off")
                                 : win.st.level === "away" ? qsTr("away card showing")
+                                : win.st.screen === "live" ? qsTr("screen shared · %1 fps").arg(win.st.fps || 0)
                                 : win.st.camera === "live" ? qsTr("live · %1 fps").arg(win.st.fps || 0)
                                 : win.st.camera === "busy" ? qsTr("camera used by another app")
                                 : win.st.camera === "stalled" ? qsTr("camera paused, reconnecting")
@@ -463,7 +482,470 @@ ApplicationWindow {
                             Timer { id: blurSend; interval: 120; onTriggered: backend.set("blur", Math.round(blurSlider.value)) }
                         }
 
+                        // The cutout around you.
+                        Repeater {
+                            model: [
+                                { key: "edgeTightness", label: qsTr("Edge"), from: -50, to: 50, base: 0,
+                                  hint: qsTr("Left lets more of your outline in, right trims the room off it") },
+                                { key: "steadiness", label: qsTr("Steadiness"), from: 0, to: 100, base: 50,
+                                  hint: qsTr("Left follows fast moves, right keeps the edge calm") },
+                                { key: "dimBackground", label: qsTr("Dim behind"), from: 0, to: 100, base: 0,
+                                  hint: qsTr("Darkens the background so you stand out") }
+                            ]
+                            delegate: RowLayout {
+                                id: cutRow
+                                required property var modelData
+                                objectName: "cutout_" + modelData.key
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                spacing: 6
+                                enabled: win.s.effect !== "off"
+                                Label { text: cutRow.modelData.label; Layout.preferredWidth: 84 }
+                                Slider {
+                                    id: cutSlider
+                                    Layout.fillWidth: true
+                                    from: cutRow.modelData.from
+                                    to: cutRow.modelData.to
+                                    stepSize: 1
+                                    focusPolicy: Qt.NoFocus
+                                    value: win.s[cutRow.modelData.key] === undefined ? cutRow.modelData.base : win.s[cutRow.modelData.key]
+                                    onMoved: cutSend.restart()
+                                    hoverEnabled: true
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: cutRow.modelData.hint
+                                    Timer { id: cutSend; interval: 80; onTriggered: backend.set(cutRow.modelData.key, Math.round(cutSlider.value)) }
+                                }
+                                Label {
+                                    Layout.preferredWidth: 34
+                                    horizontalAlignment: Text.AlignRight
+                                    text: Math.round(cutSlider.value)
+                                    color: Math.round(cutSlider.value) === cutRow.modelData.base ? win.muted : theme.foreground
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onDoubleClicked: backend.set(cutRow.modelData.key, "reset")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Six backgrounds: pictures or video loops.
+                        SectionTitle { text: qsTr("backgrounds"); Layout.leftMargin: 20; Layout.rightMargin: 20 }
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            columns: 3
+                            columnSpacing: 8
+                            rowSpacing: 8
+
+                            Repeater {
+                                model: 6
+                                delegate: Rectangle {
+                                    id: tile
+                                    required property int index
+                                    readonly property string path: (win.s.backgrounds || [])[index] || ""
+                                    readonly property bool inUse: win.s.effect === "picture" && win.s.background === index
+                                    objectName: "background_" + (index + 1)
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    Layout.preferredHeight: width * 9 / 16
+                                    radius: Math.min(6, theme.radius)
+                                    color: Qt.darker(win.panel, theme.light ? 1.06 : 1.3)
+                                    border.width: inUse ? 2 : 1
+                                    border.color: inUse ? theme.accent : (hover.containsMouse ? win.muted : "transparent")
+
+                                    Image {
+                                        anchors.fill: parent
+                                        anchors.margins: tile.border.width
+                                        visible: tile.path !== ""
+                                        source: backend.thumbUrl(tile.path)
+                                        fillMode: Image.PreserveAspectCrop
+                                        asynchronous: true
+                                        sourceSize.width: 320
+                                    }
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: tile.path === ""
+                                        text: qsTr("+ Add")
+                                        color: win.muted
+                                    }
+                                    Label {
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.margins: 5
+                                        text: tile.index + 1
+                                        color: "white"
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                        style: Text.Outline
+                                        styleColor: Qt.rgba(0, 0, 0, 0.6)
+                                    }
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.bottom: parent.bottom
+                                        anchors.margins: 5
+                                        visible: win.isLoop(tile.path)
+                                        width: loopLabel.implicitWidth + 10
+                                        height: loopLabel.implicitHeight + 4
+                                        radius: height / 2
+                                        color: Qt.rgba(0, 0, 0, 0.6)
+                                        Label { id: loopLabel; anchors.centerIn: parent; text: qsTr("▶ loop"); color: "white"; font.pixelSize: 10 }
+                                    }
+                                    MouseArea {
+                                        id: hover
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (tile.path === "") {
+                                                picker.slot = tile.index + 1
+                                                picker.open()
+                                            } else {
+                                                win.useBackground(tile.index)
+                                            }
+                                        }
+                                    }
+                                    // A file dropped from the file manager fills (or replaces) this slot.
+                                    DropArea {
+                                        id: drop
+                                        anchors.fill: parent
+                                        keys: ["text/uri-list"]
+                                        onDropped: (event) => {
+                                            if (event.hasUrls && event.urls.length > 0) {
+                                                backend.addBackground(tile.index + 1, event.urls[0].toString())
+                                                win.notify(qsTr("Adding background %1…").arg(tile.index + 1))
+                                                event.acceptProposedAction()
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        visible: drop.containsDrag
+                                        radius: tile.radius
+                                        color: Qt.rgba(0, 0, 0, 0.55)
+                                        border.width: 2
+                                        border.color: theme.accent
+                                        Label { anchors.centerIn: parent; text: qsTr("Drop here"); color: "white" }
+                                    }
+                                    readonly property bool hovered: hover.containsMouse || clearArea.containsMouse || replaceArea.containsMouse
+                                    // Puts another picture or loop in this slot.
+                                    Rectangle {
+                                        objectName: "replaceBackground_" + (tile.index + 1)
+                                        anchors.right: clearButton.left
+                                        anchors.top: parent.top
+                                        anchors.margins: 4
+                                        anchors.rightMargin: 4
+                                        width: 20
+                                        height: 20
+                                        radius: 10
+                                        visible: tile.path !== "" && tile.hovered
+                                        color: Qt.rgba(0, 0, 0, replaceArea.containsMouse ? 0.85 : 0.6)
+                                        Label { anchors.centerIn: parent; text: "⟳"; color: "white"; font.pixelSize: 12 }
+                                        ToolTip.visible: replaceArea.containsMouse
+                                        ToolTip.text: qsTr("Replace with a picture or video loop")
+                                        MouseArea {
+                                            id: replaceArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: {
+                                                picker.slot = tile.index + 1
+                                                picker.open()
+                                            }
+                                        }
+                                    }
+                                    // Empties the slot; above the tile's own click.
+                                    Rectangle {
+                                        id: clearButton
+                                        objectName: "clearBackground_" + (tile.index + 1)
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: 4
+                                        width: 20
+                                        height: 20
+                                        radius: 10
+                                        visible: tile.path !== "" && tile.hovered
+                                        ToolTip.visible: clearArea.containsMouse
+                                        ToolTip.text: qsTr("Remove")
+                                        color: Qt.rgba(0, 0, 0, clearArea.containsMouse ? 0.85 : 0.6)
+                                        Label { anchors.centerIn: parent; text: "×"; color: "white" }
+                                        MouseArea {
+                                            id: clearArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            onClicked: {
+                                                backend.clearBackground(tile.index + 1)
+                                                win.notify(qsTr("Background %1 removed").arg(tile.index + 1))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            text: (win.s.backgrounds || []).length === 0 ? qsTr("Making your starter backgrounds…")
+                                : qsTr("Click a tile to put it behind you. To add your own, drop a picture or video loop (mp4, webm, mov, gif) on a tile, or hover one and press ⟳. G steps through them.")
+                            wrapMode: Text.Wrap
+                            color: win.muted
+                            font.pixelSize: 12
+                        }
+
+                        // A shared screen in the picture.
+                        SectionTitle { text: qsTr("screen"); Layout.leftMargin: 20; Layout.rightMargin: 20 }
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            columns: 2
+                            columnSpacing: 8
+                            rowSpacing: 8
+                            Repeater {
+                                model: [
+                                    { id: "camera", label: qsTr("Camera only") },
+                                    { id: "bubble", label: qsTr("Screen + me") },
+                                    { id: "side", label: qsTr("Side by side") },
+                                    { id: "screen", label: qsTr("Screen only") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "layout_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    key: modelData.id === "bubble" ? "D" : ""
+                                    on: (win.s.layout || "camera") === modelData.id
+                                    onClicked: win.setLayout(modelData.id)
+                                }
+                            }
+                        }
+
+                        Label {
+                            objectName: "screenState"
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            visible: text !== ""
+                            text: win.st.screen === "picking" ? qsTr("Pick a monitor or window in the desktop's picker.")
+                                : win.st.screen === "ended" ? qsTr("The shared window or monitor went away, so the call sees your camera again.")
+                                : win.st.screen === "failed" ? qsTr("Couldn't share the screen: %1").arg(win.st.screenDetail || "")
+                                : win.st.screen === "live" ? qsTr("Sharing. Only the monitor or window you picked is shown.")
+                                : ""
+                            color: win.st.screen === "failed" ? (theme.colors.red || "#e06c75") : win.muted
+                            wrapMode: Text.Wrap
+                            font.pixelSize: 12
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            enabled: win.s.layout === "bubble"
+                            Label { text: qsTr("Bubble"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                model: [
+                                    { id: "small", size: 22, label: qsTr("S") },
+                                    { id: "medium", size: 30, label: qsTr("M") },
+                                    { id: "large", size: 40, label: qsTr("L") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.bubbleSize || 30) === modelData.size
+                                    onClicked: backend.set("bubbleSize", modelData.id)
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            enabled: win.s.layout === "bubble"
+                            Label { text: qsTr("Corner"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                // As the people watching see it, like the status corner.
+                                model: [
+                                    { id: "top-left", label: "↖" },
+                                    { id: "top-right", label: "↗" },
+                                    { id: "bottom-left", label: "↙" },
+                                    { id: "bottom-right", label: "↘" }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: win.s.bubbleCorner === modelData.id
+                                    onClicked: backend.set("bubbleCorner", modelData.id)
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 14
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            Switch {
+                                objectName: "pointer"
+                                text: qsTr("Show the pointer")
+                                checked: win.s.pointer !== false
+                                focusPolicy: Qt.NoFocus
+                                onToggled: backend.set("pointer", checked)
+                            }
+                            Item { Layout.fillWidth: true }
+                            Chip {
+                                objectName: "pickScreen"
+                                text: qsTr("Pick another…")
+                                onClicked: backend.screen("pick")
+                            }
+                        }
+
                         SectionTitle { text: qsTr("camera"); Layout.leftMargin: 20; Layout.rightMargin: 20 }
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            columns: 3
+                            columnSpacing: 8
+                            rowSpacing: 8
+                            Repeater {
+                                model: [
+                                    { id: "natural", label: qsTr("Natural") },
+                                    { id: "warm", label: qsTr("Warm") },
+                                    { id: "cool", label: qsTr("Cool") },
+                                    { id: "studio", label: qsTr("Studio") },
+                                    { id: "lowlight", label: qsTr("Low light") },
+                                    { id: "vivid", label: qsTr("Vivid") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "preset_look_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: win.s.preset === modelData.id
+                                    onClicked: {
+                                        backend.set("preset", modelData.id)
+                                        win.notify(qsTr("Look: %1").arg(modelData.label))
+                                    }
+                                }
+                            }
+                        }
+
+                        Switch {
+                            objectName: "autoLight"
+                            Layout.leftMargin: 14
+                            text: qsTr("Auto light: keep my face evenly lit")
+                            checked: !!win.s.autoLight
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.set("autoLight", checked)
+                        }
+
+                        // The picture, tuned in software: the Mac's camera has
+                        // no controls of its own.
+                        Repeater {
+                            model: [
+                                { key: "brightness", label: qsTr("Brightness"), from: -100 },
+                                { key: "contrast", label: qsTr("Contrast"), from: -100 },
+                                { key: "saturation", label: qsTr("Colour"), from: -100 },
+                                { key: "warmth", label: qsTr("Warmth"), from: -100 },
+                                { key: "shadows", label: qsTr("Shadows"), from: 0 },
+                                { key: "sharpness", label: qsTr("Sharpness"), from: 0 },
+                                { key: "denoise", label: qsTr("Noise"), from: 0 }
+                            ]
+                            delegate: RowLayout {
+                                id: tuneRow
+                                required property var modelData
+                                objectName: "tune_" + modelData.key
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 20
+                                Layout.rightMargin: 20
+                                spacing: 6
+                                Label { text: tuneRow.modelData.label; Layout.preferredWidth: 84 }
+                                Slider {
+                                    id: tuneSlider
+                                    Layout.fillWidth: true
+                                    from: tuneRow.modelData.from
+                                    to: tuneRow.modelData.to === undefined ? 100 : tuneRow.modelData.to
+                                    stepSize: 1
+                                    focusPolicy: Qt.NoFocus
+                                    value: win.s[tuneRow.modelData.key] === undefined ? (tuneRow.modelData.base || 0) : win.s[tuneRow.modelData.key]
+                                    onMoved: tuneSend.restart()
+                                    Timer { id: tuneSend; interval: 80; onTriggered: backend.set(tuneRow.modelData.key, Math.round(tuneSlider.value)) }
+                                }
+                                Label {
+                                    Layout.preferredWidth: 34
+                                    horizontalAlignment: Text.AlignRight
+                                    text: Math.round(tuneSlider.value)
+                                    color: Math.round(tuneSlider.value) === (tuneRow.modelData.base || 0) ? win.muted : theme.foreground
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        // Double-click the number: back to 0.
+                                        onDoubleClicked: backend.set(tuneRow.modelData.key, "reset")
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            Label { text: qsTr("Flicker"); Layout.preferredWidth: 84 }
+                            Repeater {
+                                model: [
+                                    { id: "off", label: qsTr("Off") },
+                                    { id: "50", label: "50 Hz" },
+                                    { id: "60", label: "60 Hz" }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "flicker_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.flicker || "off") === modelData.id
+                                    onClicked: {
+                                        backend.set("flicker", modelData.id)
+                                        win.notify(modelData.id === "off" ? qsTr("Anti-flicker off")
+                                                   : qsTr("Anti-flicker for %1 Hz lights").arg(modelData.id))
+                                    }
+                                }
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            text: qsTr("If lights pulse or band in the picture, match your mains: 50 Hz in Europe, Africa and most of Asia, 60 Hz in the Americas.")
+                            wrapMode: Text.Wrap
+                            color: win.muted
+                            font.pixelSize: 12
+                        }
+                        Chip {
+                            objectName: "resetTuning"
+                            Layout.leftMargin: 20
+                            text: qsTr("Reset picture")
+                            enabled: win.s.preset !== "natural"
+                            onClicked: {
+                                backend.set("tuning", "reset")
+                                win.notify(qsTr("Picture back to how the camera sees it"))
+                            }
+                        }
 
                         Switch {
                             Layout.leftMargin: 14
@@ -516,6 +998,18 @@ ApplicationWindow {
         }
     }
 
+    FileDialog {
+        id: picker
+        property int slot: 1
+        title: qsTr("A picture or video loop for background %1").arg(slot)
+        nameFilters: [qsTr("Pictures and videos (%1)").arg("*.jpg *.jpeg *.png *.webp *.bmp *.mp4 *.webm *.mov *.mkv *.m4v *.gif"),
+                      qsTr("All files (*)")]
+        onAccepted: {
+            backend.addBackground(slot, selectedFile.toString())
+            win.notify(qsTr("Adding background %1…").arg(slot))
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -549,7 +1043,9 @@ ApplicationWindow {
                     { keys: "1 2 3", action: qsTr("No effect, blur, picture") },
                     { keys: "Space", action: qsTr("Turn the effect off or back on") },
                     { keys: "[ / ]", action: qsTr("Less or more blur") },
+                    { keys: "G", action: qsTr("Next background") },
                     { keys: "M", action: qsTr("Mirror the video") },
+                    { keys: "D", action: qsTr("Share your screen with you in a bubble, or stop") },
                     { keys: "A", action: qsTr("Away card when you leave") },
                     { keys: "S", action: qsTr("Start the engine") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },

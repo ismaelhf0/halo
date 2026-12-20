@@ -45,6 +45,14 @@ public:
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
     // A preset id, the user's own words, or "off".
     Q_INVOKABLE void say(const QString &status);
+    // "pick" (choose a monitor or window again) or "stop" the shared screen.
+    Q_INVOKABLE void screen(const QString &action);
+    // Fills background slot 1..6 with a picture or video (a path or a
+    // file:// URL), or empties it.
+    Q_INVOKABLE void addBackground(int slot, const QString &file);
+    Q_INVOKABLE void clearBackground(int slot);
+    // A file:// URL for a background slot's tile picture.
+    Q_INVOKABLE QString thumbUrl(const QString &path) const;
     // Starts the engine's service, when it isn't running.
     Q_INVOKABLE void startEngine();
     // For the preview; safe from the render thread.

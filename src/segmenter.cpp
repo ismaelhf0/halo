@@ -1,8 +1,10 @@
 #include "segmenter.h"
 
+#include <opencv2/imgproc.hpp>
+
 bool Segmenter::load(const std::vector<uchar> &model, std::string *error) {
     try {
-        m_net = cv::dnn::readNetFromONNX(model);
+        m_net = cv::dnn::readNetFromTFLite(model);
     } catch (const cv::Exception &e) {
         if (error)
             *error = e.what();
@@ -19,18 +21,12 @@ bool Segmenter::load(const std::vector<uchar> &model, std::string *error) {
 }
 
 cv::Mat Segmenter::run(const cv::Mat &bgr) {
-    constexpr int size = 192;
-    // PP-HumanSeg takes RGB scaled to -1..1, as NCHW.
-    const cv::Mat blob = cv::dnn::blobFromImage(bgr, 1.0 / 127.5, cv::Size(size, size),
-                                                cv::Scalar(127.5, 127.5, 127.5), true, false, CV_32F);
+    // Shrunk with area averaging first: blobFromImage's own resize samples,
+    // which turns a 1280-wide frame's detail into noise at 256.
+    cv::resize(bgr, m_small, cv::Size(256, 144), 0, 0, cv::INTER_AREA);
+    // RGB scaled to 0..1, as NCHW (OpenCV's TFLite reader takes it so).
+    const cv::Mat blob = cv::dnn::blobFromImage(m_small, 1.0 / 255, cv::Size(), cv::Scalar(), true, false, CV_32F);
     m_net.setInput(blob);
-    cv::Mat out = m_net.forward();  // [1, 2, H, W]: background and person logits
-
-    const int h = out.size[2], w = out.size[3];
-    const cv::Mat background(h, w, CV_32F, out.ptr<float>(0, 0));
-    const cv::Mat person(h, w, CV_32F, out.ptr<float>(0, 1));
-    // A softmax over two classes is the sigmoid of their difference.
-    cv::Mat e;
-    cv::exp(background - person, e);
-    return 1.0 / (1.0 + e);
+    const cv::Mat out = m_net.forward();  // [1, 1, 144, 256]: the person, 0..1
+    return cv::Mat(out.size[2], out.size[3], CV_32F, const_cast<float *>(out.ptr<float>())).clone();
 }

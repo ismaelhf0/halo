@@ -30,6 +30,10 @@ struct EngineState {
     QString outputDevice;
     // The PipeWire camera: "ok", "waiting", or why it failed.
     QString pipewire;
+    // The shared screen: "off", "picking" (the desktop's picker is up),
+    // "live", "ended" (the window or monitor went away) or "failed".
+    QString screen = QStringLiteral("off");
+    QString screenDetail;
     // See ladder::name, plus "standby" and "away" (the away card is up).
     QString level = QStringLiteral("card");
     QStringList readers;                     // the apps watching, "Discord"
@@ -56,6 +60,8 @@ struct EngineState {
 // chosen per frame by the ladder: if the camera stalls the call sees a
 // paused card within a second, and if the mask is late the frame is softened
 // rather than shown raw.
+struct ScreenFrames;
+
 class Engine : public QObject {
     Q_OBJECT
 
@@ -67,7 +73,7 @@ public:
     };
 
     struct Timing {
-        int maskHz = 15;              // model runs per second, at most
+        int maskHz = 30;              // model runs per second, at most: every frame
         int standbyMs = 1000;         // how often the idle device is refreshed
         int lingerMs = 5000;          // camera stays on after the last reader
         int cameraRetryMs = 1000;     // how often a busy camera is tried again
@@ -96,6 +102,11 @@ public:
     // The theme's accent, for the status tag's band and glow.
     void setAccent(const QColor &accent);
 
+    // Where a shared screen's frames arrive; set before start(). The
+    // settings' layout says whether and how they are shown.
+    void setScreen(ScreenFrames *frames) { m_screen = frames; }
+    void setScreenState(const QString &state, const QString &detail);
+
     // Keeps the camera on with no reader, for the window's preview.
     void setHold(bool hold) { m_hold = hold; m_wake.notify_all(); }
 
@@ -112,6 +123,7 @@ private:
     template <typename F> void updateState(F change);
 
     Parts m_parts;
+    ScreenFrames *m_screen = nullptr;
     const bool m_safeModeAtStart;
     const Timing m_timing;
     cv::Size m_size;
@@ -131,6 +143,10 @@ private:
     Clock::time_point m_frameAt{};
     cv::Mat m_maskProb;  // the newest smoothed person probability
     Clock::time_point m_maskAt{};
+    // The frame that mask was made from: shown with it, so the edge sits on
+    // you even when you move, instead of trailing a frame behind.
+    cv::Mat m_maskFrame;
+    long m_maskFrameSeq = -1;
     bool m_maskBroken = false;
     std::atomic<int> m_maskMs{0};
     std::atomic<int> m_maskHz{15};

@@ -1,5 +1,6 @@
 #include "enginehost.h"
 
+#include "backdrop.h"
 #include "pwcamera.h"
 #include "tee.h"
 
@@ -10,8 +11,11 @@
 
 #include <QDateTime>
 #include <QDebug>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QStandardPaths>
+#include <QUrl>
 
 #include <opencv2/imgcodecs.hpp>
 
@@ -43,7 +47,7 @@ std::unique_ptr<Engine> buildEngine(const EngineHost::Options &options, QObject 
         outputs.push_back(std::make_unique<Loopback>(settings.label, settings.output));
     parts.sink = std::make_unique<TeeSink>(std::move(outputs));
     if (!safeMode) {
-        QFile model(QStringLiteral(":/model/pphumanseg.onnx"));
+        QFile model(QStringLiteral(":/model/selfie.tflite"));
         auto segmenter = std::make_unique<Segmenter>();
         std::string error;
         if (model.open(QIODevice::ReadOnly)) {
@@ -63,6 +67,7 @@ EngineHost::Options EngineHost::defaultOptions() {
     o.settingsPath = Settings::defaultPath();
     o.socketPath = control::socketPath();
     o.crashFile = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + QStringLiteral("/halo/starts");
+    o.backgroundsDir = backdrop::folder();
     return o;
 }
 
@@ -90,6 +95,62 @@ EngineHost::EngineHost(const Options &options, std::unique_ptr<Engine> engine, Q
             m_broadcast.start();
     }, Qt::QueuedConnection);
 
+    // A shared screen is never brought back by itself: after a restart
+    // the call sees the camera until the screen is asked for again.
+    m_engine->setScreen(&m_screenFrames);
+    if (m_engine->settings().layout != QLatin1String("camera")) {
+        Settings settings = m_engine->settings();
+        settings.layout = QStringLiteral("camera");
+        m_engine->setSettings(settings);
+    }
+    connect(&m_portal, &ScreenPortal::started, this, [this](int fd, quint32 node, const QString &token) {
+        const Settings settings = m_engine->settings();
+        m_screenFeed = std::make_unique<ScreenFeed>(&m_screenFrames, cv::Size(settings.width & ~1, settings.height & ~1), settings.fps);
+        QString error;
+        if (!m_screenFeed->open(fd, node, &error)) {
+            m_screenFeed.reset();
+            m_portal.stop();
+            screenOver(QStringLiteral("failed"), error);
+            return;
+        }
+        qInfo() << "sharing a screen";
+        m_engine->setScreenState(QStringLiteral("live"), QString());
+        m_screenWatch.start();
+        if (token != settings.screenToken) {
+            Settings next = m_engine->settings();
+            next.screenToken = token;
+            apply(next);
+        }
+        // Changed while the picker was up.
+        syncScreen();
+    });
+    connect(&m_portal, &ScreenPortal::failed, this, [this](const QString &reason, bool cancelled) {
+        if (!cancelled)
+            qWarning().noquote() << "screen share failed:" << reason;
+        screenOver(cancelled ? QStringLiteral("off") : QStringLiteral("failed"), cancelled ? QString() : reason);
+    });
+    // The stream ends from PipeWire's thread; checked here, twice a second.
+    m_screenWatch.setInterval(500);
+    connect(&m_screenWatch, &QTimer::timeout, this, [this] {
+        if (m_screenFeed && m_screenFeed->ended()) {
+            qInfo() << "the shared screen ended";
+            stopScreen();
+            screenOver(QStringLiteral("ended"), QStringLiteral("the shared window or monitor went away"));
+        }
+    });
+
+    // The first run draws the starter backgrounds, off the event loop: the
+    // loop takes a few seconds to render.
+    if (m_engine->settings().backgrounds.isEmpty() && !m_options.backgroundsDir.isEmpty()) {
+        const Settings settings = m_engine->settings();
+        const QString dir = m_options.backgroundsDir;
+        const cv::Size size(settings.width & ~1, settings.height & ~1);
+        m_starters = std::thread([this, dir, size] {
+            const QStringList paths = backdrop::makeStarters(dir, size);
+            QMetaObject::invokeMethod(this, [this, paths] { startersMade(paths); }, Qt::QueuedConnection);
+        });
+    }
+
     m_healthy.setSingleShot(true);
     m_healthy.setInterval(int(CrashGuard::healthyAfterMs));
     connect(&m_healthy, &QTimer::timeout, this, [this] { CrashGuard(m_options.crashFile).markHealthy(); });
@@ -99,7 +160,138 @@ EngineHost::~EngineHost() {
     // The server closes its clients as it is destroyed, after m_holds is
     // gone; a "client gone" then must not reach this half-destroyed object.
     disconnect(&m_server, nullptr, this, nullptr);
+    disconnect(&m_portal, nullptr, this, nullptr);
+    if (m_starters.joinable())
+        m_starters.join();
+    m_screenFeed.reset();
+    m_portal.stop();
     m_engine->stop();
+}
+
+void EngineHost::apply(const Settings &settings) {
+    m_engine->setSettings(settings);
+    if (!settings.save(m_options.settingsPath))
+        qWarning() << "couldn't save the settings to" << m_options.settingsPath;
+    m_server.broadcast(snapshot());
+}
+
+void EngineHost::startersMade(const QStringList &paths) {
+    Settings settings = m_engine->settings();
+    while (settings.backgrounds.size() < backdrop::kSlots)
+        settings.backgrounds << QString();
+    for (int i = 0; i < backdrop::kSlots && i < paths.size(); ++i)
+        if (settings.backgrounds[i].isEmpty())
+            settings.backgrounds[i] = paths[i];
+    qInfo() << "starter backgrounds ready";
+    apply(settings);
+}
+
+QJsonObject EngineHost::handleBackground(const QJsonObject &request) {
+    const QString action = request.value("action").toString();
+    const int slot = request.value("slot").toInt() - 1;  // 1..6 as people count
+    if (slot < 0 || slot >= backdrop::kSlots)
+        return {{"ok", false}, {"error", QStringLiteral("background slots go from 1 to 6")}};
+    Settings settings = m_engine->settings();
+    while (settings.backgrounds.size() < backdrop::kSlots)
+        settings.backgrounds << QString();
+    const QString dir = m_options.backgroundsDir;
+    // Only files Halo copied are ever deleted.
+    auto forget = [&](const QString &path) {
+        if (!path.isEmpty() && !dir.isEmpty() && QFileInfo(path).absolutePath() == QDir(dir).absolutePath()) {
+            QFile::remove(path);
+            QFile::remove(backdrop::thumbPath(path));
+        }
+    };
+
+    if (action == QLatin1String("clear")) {
+        const QString old = settings.backgrounds[slot];
+        settings.backgrounds[slot].clear();
+        if (settings.background == slot || settings.picture == old) {
+            settings.background = -1;
+            settings.picture.clear();
+            if (settings.effect == Settings::Picture)
+                settings.effect = Settings::Blur;
+            if (settings.lastEffect == Settings::Picture)
+                settings.lastEffect = Settings::Blur;
+        }
+        apply(settings);
+        forget(old);
+        return snapshot();
+    }
+    if (action != QLatin1String("add"))
+        return {{"ok", false}, {"error", QStringLiteral("background takes add or clear")}};
+    if (dir.isEmpty())
+        return {{"ok", false}, {"error", QStringLiteral("no folder for backgrounds")}};
+
+    QString path = request.value("path").toString();
+    if (path.startsWith(QLatin1String("file://")))
+        path = QUrl(path).toLocalFile();
+    const QFileInfo file(path);
+    if (!file.isFile())
+        return {{"ok", false}, {"error", QStringLiteral("no file at %1").arg(path)}};
+    if (file.size() > 1024LL * 1024 * 1024)
+        return {{"ok", false}, {"error", QStringLiteral("%1 is over 1 GB; trim the loop first").arg(file.fileName())}};
+    const cv::Mat first = backdrop::firstFrame(file.absoluteFilePath());
+    if (first.empty())
+        return {{"ok", false}, {"error", QStringLiteral("can't read %1 as a picture or a video").arg(file.fileName())}};
+
+    QDir().mkpath(dir);
+    const QString suffix = file.suffix().isEmpty() ? QStringLiteral("jpg") : file.suffix().toLower();
+    const QString copy = QStringLiteral("%1/slot%2-%3.%4").arg(dir).arg(slot + 1).arg(QDateTime::currentMSecsSinceEpoch()).arg(suffix);
+    if (!QFile::copy(file.absoluteFilePath(), copy))
+        return {{"ok", false}, {"error", QStringLiteral("couldn't copy %1 into %2").arg(file.fileName(), dir)}};
+    backdrop::writeThumb(first, backdrop::thumbPath(copy));
+
+    const QString old = settings.backgrounds[slot];
+    settings.backgrounds[slot] = copy;
+    settings.set(QStringLiteral("background"), QString::number(slot + 1));
+    apply(settings);
+    if (old != copy)
+        forget(old);
+    return snapshot();
+}
+
+void EngineHost::syncScreen() {
+    const Settings settings = m_engine->settings();
+    const bool want = settings.layout != QLatin1String("camera");
+    if (!want) {
+        if (m_screenFeed || m_portal.active() || m_portal.busy()) {
+            stopScreen();
+            m_engine->setScreenState(QStringLiteral("off"), QString());
+        }
+        return;
+    }
+    if (m_portal.busy())
+        return;  // the picker is up; started() syncs again
+    // The pointer is chosen when the share starts: switching it starts
+    // again, with the remembered pick, so no picker shows.
+    if (m_screenFeed && settings.pointer != m_screenPointer)
+        stopScreen();
+    if (!m_screenFeed)
+        startScreen();
+}
+
+void EngineHost::startScreen() {
+    const Settings settings = m_engine->settings();
+    m_screenPointer = settings.pointer;
+    m_engine->setScreenState(QStringLiteral("picking"), QString());
+    m_portal.start(settings.pointer, settings.screenToken);
+}
+
+void EngineHost::stopScreen() {
+    m_screenWatch.stop();
+    m_screenFeed.reset();
+    m_portal.stop();
+}
+
+void EngineHost::screenOver(const QString &state, const QString &detail) {
+    stopScreen();
+    m_engine->setScreenState(state, detail);
+    Settings settings = m_engine->settings();
+    if (settings.layout != QLatin1String("camera")) {
+        settings.layout = QStringLiteral("camera");
+        apply(settings);
+    }
 }
 
 bool EngineHost::start(QString *error) {
@@ -146,15 +338,37 @@ QJsonObject EngineHost::handle(const QJsonObject &request, quintptr client) {
         const QString text = value.isBool() ? (value.toBool() ? QStringLiteral("on") : QStringLiteral("off"))
                              : value.isDouble() ? QString::number(value.toInt())
                                                 : value.toString();
-        const QString error = settings.set(request.value("key").toString(), text);
+        const QString key = request.value("key").toString();
+        if (key == QLatin1String("screenToken"))
+            return {{"ok", false}, {"error", QStringLiteral("unknown setting screenToken")}};
+        const QString error = settings.set(key, text);
         if (!error.isEmpty())
             return {{"ok", false}, {"error", error}};
-        m_engine->setSettings(settings);
-        if (!settings.save(m_options.settingsPath))
-            qWarning() << "couldn't save the settings to" << m_options.settingsPath;
-        const QJsonObject reply = snapshot();
-        m_server.broadcast(reply);
-        return reply;
+        apply(settings);
+        syncScreen();
+        return snapshot();
+    }
+    if (cmd == QLatin1String("background"))
+        return handleBackground(request);
+    if (cmd == QLatin1String("screen")) {
+        // "pick": forget the last pick and show the desktop's picker, keeping
+        // the layout (or you in a bubble, from the camera alone). "stop":
+        // back to the camera.
+        const QString action = request.value("action").toString();
+        Settings settings = m_engine->settings();
+        if (action == QLatin1String("stop")) {
+            settings.layout = QStringLiteral("camera");
+        } else if (action == QLatin1String("pick")) {
+            settings.screenToken.clear();
+            if (settings.layout == QLatin1String("camera"))
+                settings.layout = QStringLiteral("bubble");
+            stopScreen();
+        } else {
+            return {{"ok", false}, {"error", QStringLiteral("screen takes pick or stop")}};
+        }
+        apply(settings);
+        syncScreen();
+        return snapshot();
     }
     return {{"ok", false}, {"error", QStringLiteral("unknown command %1").arg(cmd)}};
 }

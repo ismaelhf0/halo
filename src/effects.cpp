@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace effects {
 
@@ -20,7 +21,25 @@ cv::Mat coverFit(const cv::Mat &image, cv::Size size) {
     return out;
 }
 
-cv::Mat shapeMask(const cv::Mat &probability, cv::Size size, bool solid, float threshold) {
+cv::Mat guidedFilter(const cv::Mat &guide, const cv::Mat &p, int radius, float eps) {
+    const cv::Size k(2 * radius + 1, 2 * radius + 1);
+    auto box = [&](const cv::Mat &m) {
+        cv::Mat out;
+        cv::boxFilter(m, out, CV_32F, k, cv::Point(-1, -1), true, cv::BORDER_REFLECT);
+        return out;
+    };
+    const cv::Mat meanI = box(guide), meanP = box(p);
+    const cv::Mat varI = box(guide.mul(guide)) - meanI.mul(meanI);
+    const cv::Mat covIP = box(guide.mul(p)) - meanI.mul(meanP);
+    cv::Mat a = covIP / (varI + eps);
+    cv::Mat b = meanP - a.mul(meanI);
+    return box(a).mul(guide) + box(b);
+}
+
+cv::Mat shapeMask(const cv::Mat &probability, cv::Size size, bool solid, float threshold, const cv::Mat &guide, float tightness) {
+    tightness = std::clamp(tightness, -0.5f, 0.5f);
+    // A tighter cut asks the model to be surer before it counts as you.
+    threshold = std::clamp(threshold + tightness * 0.4f, 0.2f, 0.8f);
     // Map threshold ± ramp to 0..1: everything above the ramp is fully the
     // person, so the model's uncertainty inside a face never turns into
     // see-through skin.
@@ -29,14 +48,99 @@ cv::Mat shapeMask(const cv::Mat &probability, cv::Size size, bool solid, float t
     cv::min(cv::max(ramped, 0.0f), 1.0f, ramped);
 
     cv::Mat mask;
-    cv::resize(ramped, mask, size, 0, 0, cv::INTER_LINEAR);
-    if (solid) {
-        cv::erode(mask, mask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
-        cv::GaussianBlur(mask, mask, cv::Size(0, 0), 2.0);
-    } else {
-        cv::GaussianBlur(mask, mask, cv::Size(0, 0), 3.0);
+    if (guide.empty() || guide.size() != size) {
+        cv::resize(ramped, mask, size, 0, 0, cv::INTER_LINEAR);
+        if (solid) {
+            cv::erode(mask, mask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
+            cv::GaussianBlur(mask, mask, cv::Size(0, 0), 2.0);
+        } else {
+            cv::GaussianBlur(mask, mask, cv::Size(0, 0), 3.0);
+        }
+        return mask;
     }
+
+    // At half size: the edge detail that matters survives, at a quarter of
+    // the cost.
+    const cv::Size half(std::max(2, size.width / 2), std::max(2, size.height / 2));
+    cv::Mat rough, gray, guideHalf;
+    cv::resize(ramped, rough, half, 0, 0, cv::INTER_LINEAR);
+    // A slightly soft start, so the model's blocky steps don't print.
+    cv::GaussianBlur(rough, rough, cv::Size(0, 0), 1.5);
+    cv::resize(guide, guideHalf, half, 0, 0, cv::INTER_AREA);
+    cv::cvtColor(guideHalf, gray, cv::COLOR_BGR2GRAY);
+    gray.convertTo(gray, CV_32F, 1.0 / 255);
+    const int radius = std::max(3, half.height / 45);
+    cv::Mat refined = guidedFilter(gray, rough, radius, solid ? 2e-3f : 4e-3f);
+    if (solid) {
+        // Picture mode: a firmer edge pulled in a touch, so no rim of the
+        // real room shows against the picture.
+        refined = (refined - 0.2f) * (1.0f / 0.65f);
+    }
+    // And the edge itself moves across its soft band.
+    if (tightness != 0)
+        refined = refined - tightness * 0.5f;
+    cv::min(cv::max(refined, 0.0f), 1.0f, refined);
+    cv::resize(refined, mask, size, 0, 0, cv::INTER_LINEAR);
     return mask;
+}
+
+void lightWrap(cv::Mat &out, const cv::Mat &background, const cv::Mat &mask, float strength) {
+    CV_Assert(out.size() == background.size() && out.size() == mask.size());
+    // Strongest just inside the edge, where the mask is part way: 4m(1-m)
+    // peaks at the middle of the edge and is 0 inside and outside.
+    cv::Mat band;
+    cv::multiply(mask, 1.0f - mask, band, 4.0 * strength);
+    cv::Mat keep;
+    cv::subtract(1.0f, band, keep);
+    cv::Mat soft;
+    cv::resize(background, soft, cv::Size(), 0.25, 0.25, cv::INTER_AREA);
+    cv::GaussianBlur(soft, soft, cv::Size(0, 0), 3);
+    cv::resize(soft, soft, out.size(), 0, 0, cv::INTER_LINEAR);
+    cv::blendLinear(soft, out, band, keep, out);
+}
+
+void tune(cv::Mat &bgr, const Tuning &t, float gain) {
+    if (bgr.empty() || (t.neutral() && std::abs(gain - 1.0f) < 0.002f))
+        return;
+    // Warmth, shadows, contrast, brightness and the anti-flicker gain are
+    // all one table per channel: one pass over the picture.
+    const float w = t.warmth / 100.0f;
+    const float channelGain[3] = {1.0f - 0.14f * w, 1.0f + 0.02f * w, 1.0f + 0.12f * w};  // B, G, R
+    const float lift = 1.0f / (1.0f + t.shadows / 100.0f * 0.7f);  // gamma below 1 lifts the dark
+    const float contrast = t.contrast >= 0 ? 1.0f + t.contrast / 100.0f : 1.0f + t.contrast / 200.0f;
+    const float offset = t.brightness * 0.6f;
+    cv::Mat lut(1, 256, CV_8UC3);
+    for (int i = 0; i < 256; ++i)
+        for (int c = 0; c < 3; ++c) {
+            float v = i * channelGain[c] * gain;
+            v = 255.0f * std::pow(std::clamp(v / 255.0f, 0.0f, 1.0f), lift);
+            v = (v - 128.0f) * contrast + 128.0f + offset;
+            lut.at<cv::Vec3b>(0, i)[c] = cv::saturate_cast<uchar>(v);
+        }
+    cv::LUT(bgr, lut, bgr);
+
+    if (t.saturation) {
+        // Towards or away from its own grey.
+        cv::Mat gray, gray3;
+        cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(gray, gray3, cv::COLOR_GRAY2BGR);
+        const double s = 1.0 + t.saturation / 100.0;
+        cv::addWeighted(bgr, s, gray3, 1.0 - s, 0, bgr);
+    }
+    if (t.sharpness > 0) {
+        cv::Mat soft;
+        cv::GaussianBlur(bgr, soft, cv::Size(0, 0), 1.4);
+        const double k = t.sharpness / 100.0 * 1.2;
+        cv::addWeighted(bgr, 1.0 + k, soft, -k, 0, bgr);
+    }
+}
+
+float meanLuma(const cv::Mat &bgr, bool centre) {
+    cv::Mat tiny;
+    const cv::Mat area = centre ? bgr(cv::Rect(bgr.cols / 4, bgr.rows / 4, bgr.cols / 2, bgr.rows / 2)) : bgr;
+    cv::resize(area, tiny, cv::Size(32, 18), 0, 0, cv::INTER_AREA);
+    const cv::Scalar m = cv::mean(tiny);
+    return float(0.114 * m[0] + 0.587 * m[1] + 0.299 * m[2]);
 }
 
 void blurBackground(const cv::Mat &frame, int strength, cv::Mat &out) {
@@ -55,6 +159,36 @@ void composite(const cv::Mat &frame, const cv::Mat &background, const cv::Mat &m
     // blendLinear works on 8-bit images directly, so there is no float copy
     // of either frame.
     cv::blendLinear(frame, background, mask, inverse, out);
+}
+
+void Denoiser::apply(cv::Mat &bgr, int strength) {
+    if (strength <= 0 || bgr.empty()) {
+        m_last.release();
+        return;
+    }
+    if (m_last.size() != bgr.size() || m_last.type() != bgr.type()) {
+        bgr.copyTo(m_last);
+        return;
+    }
+    // How much each pixel changed, at half size and slightly blurred, so
+    // grain itself doesn't read as motion.
+    const cv::Size half(bgr.cols / 2, bgr.rows / 2);
+    cv::Mat small, lastSmall;
+    cv::resize(bgr, small, half, 0, 0, cv::INTER_AREA);
+    cv::resize(m_last, lastSmall, half, 0, 0, cv::INTER_AREA);
+    cv::cvtColor(small, m_gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(lastSmall, m_lastGray, cv::COLOR_BGR2GRAY);
+    cv::absdiff(m_gray, m_lastGray, m_diff);
+    cv::GaussianBlur(m_diff, m_diff, cv::Size(5, 5), 0);
+    // Weight of the past: up to 0.8 where still, none past ~6% change.
+    const float most = 0.8f * strength / 100.0f;
+    m_diff.convertTo(m_weight, CV_32F, -most / 16.0, most);
+    cv::max(m_weight, 0.0f, m_weight);
+    cv::resize(m_weight, m_weight, bgr.size(), 0, 0, cv::INTER_LINEAR);
+    cv::Mat now;
+    cv::subtract(1.0f, m_weight, now);
+    cv::blendLinear(m_last, bgr, m_weight, now, bgr);
+    bgr.copyTo(m_last);
 }
 
 void toYuyv(const cv::Mat &bgr, std::vector<uint8_t> &out) {

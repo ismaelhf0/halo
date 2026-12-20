@@ -18,14 +18,18 @@ const cv::Size kSize(320, 240);
 
 class FakeCamera : public FrameSource {
 public:
-    enum Mode { Deliver, Stall, Busy, Missing };
+    // Blink: bright, dark, bright...; Flat: a still, even grey (60).
+    enum Mode { Deliver, Stall, Busy, Missing, Blink, Flat };
     std::atomic<int> mode{Deliver};
     std::atomic<int> opens{0};
     std::atomic<bool> open_{false};
     std::atomic<long> served{0};
 
-    bool open(cv::Size, int, QString *error) override {
+    std::atomic<int> fps{0};  // the rate it was last opened at
+
+    bool open(cv::Size, int rate, QString *error) override {
         ++opens;
+        fps = rate;
         if (mode == Busy) { *error = QStringLiteral("busy"); return false; }
         if (mode == Missing) { *error = QStringLiteral("missing"); return false; }
         open_ = true;
@@ -40,6 +44,18 @@ public:
             return Grab::Timeout;
         }
         std::this_thread::sleep_for(33ms);
+        if (mode == Flat) {
+            bgr.create(kSize, CV_8UC3);
+            bgr.setTo(cv::Scalar::all(60));
+            ++served;
+            return Grab::Frame;
+        }
+        if (mode == Blink) {
+            bgr.create(kSize, CV_8UC3);
+            bgr.setTo(cv::Scalar::all(served % 2 == 0 ? 220 : 40));
+            ++served;
+            return Grab::Frame;
+        }
         // A bright frame with a dark square "person" in the middle, so a
         // blur visibly changes it.
         bgr.create(kSize, CV_8UC3);
@@ -90,17 +106,21 @@ public:
     std::atomic<int> delayMs{0};
     std::atomic<int> runs{0};
     std::atomic<bool> nobody{false};  // the person left the picture
+    std::atomic<bool> brightIsPerson{false};  // for Blink: you're the bright frames
+    std::atomic<bool> jitter{false};  // the edge jumps 3 columns every other run
     bool loaded() const override { return true; }
-    cv::Mat run(const cv::Mat &) override {
+    cv::Mat run(const cv::Mat &frame) override {
         ++runs;
         if (delayMs)
             std::this_thread::sleep_for(std::chrono::milliseconds(int(delayMs)));
         if (throws)
             throw std::runtime_error("fake model failure");
+        if (brightIsPerson)
+            return cv::Mat(48, 64, CV_32F, cv::Scalar(cv::mean(frame)[0] > 128 ? 1.0f : 0.0f));
         // The person is the middle third.
         cv::Mat p(48, 64, CV_32F, cv::Scalar(0.0f));
         if (!nobody)
-            p(cv::Rect(21, 0, 22, 48)).setTo(1.0f);
+            p(jitter && runs % 2 ? cv::Rect(18, 0, 25, 48) : cv::Rect(21, 0, 22, 48)).setTo(1.0f);
         return p;
     }
 };

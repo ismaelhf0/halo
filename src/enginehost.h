@@ -2,12 +2,15 @@
 
 #include "control.h"
 #include "engine.h"
+#include "portal.h"
+#include "screen.h"
 
 #include <QObject>
 #include <QSet>
 #include <QTimer>
 
 #include <memory>
+#include <thread>
 
 // Runs the engine as a service: builds it on the real camera, virtual camera
 // and model, keeps the settings file, answers the control socket, and marks
@@ -21,6 +24,9 @@ public:
         QString socketPath;
         QString crashFile;
         bool forceSafeMode = false;
+        // Where added backgrounds are copied; empty: adding is refused and
+        // no starter set is made (the tests).
+        QString backgroundsDir;
     };
 
     explicit EngineHost(const Options &options, QObject *parent = nullptr);
@@ -39,8 +45,25 @@ public:
     static Options defaultOptions();
 
 private:
+    // Starts or stops the screen share to match the settings' layout.
+    void syncScreen();
+    void startScreen();
+    void stopScreen();
+    // Back to the camera alone, saved and told to every client, saying why.
+    void screenOver(const QString &state, const QString &detail);
+    void apply(const Settings &settings);
+    QJsonObject handleBackground(const QJsonObject &request);
+    // Puts the starter set into the slots still empty, once it is drawn.
+    void startersMade(const QStringList &paths);
+
     Options m_options;
     std::unique_ptr<Engine> m_engine;
+    ScreenFrames m_screenFrames;
+    ScreenPortal m_portal;
+    std::unique_ptr<ScreenFeed> m_screenFeed;
+    bool m_screenPointer = true;  // what the running share was started with
+    QTimer m_screenWatch;
+    std::thread m_starters;
     ControlServer m_server;
     QSet<quintptr> m_holds;
     QTimer m_healthy;

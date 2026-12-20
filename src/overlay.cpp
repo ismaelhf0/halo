@@ -194,12 +194,35 @@ Layer away(const QString &title, const QString &detail, cv::Size frame, bool fli
 }
 
 void blend(cv::Mat &bgr, const Layer &layer) {
-    if (layer.empty() || bgr.empty())
+    blend(bgr, layer, 1.0f, {0, 0});
+}
+
+void blend(cv::Mat &bgr, const Layer &layer, float opacity, cv::Point shift) {
+    if (layer.empty() || bgr.empty() || opacity <= 0.004f)
         return;
-    const cv::Rect area = cv::Rect(layer.at, layer.bgra.size()) & cv::Rect(0, 0, bgr.cols, bgr.rows);
+    const cv::Point at = layer.at + shift;
+    const cv::Rect area = cv::Rect(at, layer.bgra.size()) & cv::Rect(0, 0, bgr.cols, bgr.rows);
     if (area.empty())
         return;
-    const cv::Point offset = area.tl() - layer.at;
+    const cv::Point offset = area.tl() - at;
+    if (opacity < 0.996f) {
+        // Premultiplied, so fading scales every channel, alpha included.
+        const int o = int(std::lround(opacity * 256));
+        for (int y = 0; y < area.height; ++y) {
+            uchar *d = bgr.ptr<uchar>(area.y + y) + area.x * 3;
+            const uchar *s = layer.bgra.ptr<uchar>(offset.y + y) + offset.x * 4;
+            for (int x = 0; x < area.width; ++x, d += 3, s += 4) {
+                const int a = (s[3] * o) >> 8;
+                if (a == 0)
+                    continue;
+                const int keep = 255 - a;
+                d[0] = uchar(std::min(255, ((s[0] * o) >> 8) + (d[0] * keep + 127) / 255));
+                d[1] = uchar(std::min(255, ((s[1] * o) >> 8) + (d[1] * keep + 127) / 255));
+                d[2] = uchar(std::min(255, ((s[2] * o) >> 8) + (d[2] * keep + 127) / 255));
+            }
+        }
+        return;
+    }
     for (int y = 0; y < area.height; ++y) {
         uchar *d = bgr.ptr<uchar>(area.y + y) + area.x * 3;
         const uchar *s = layer.bgra.ptr<uchar>(offset.y + y) + offset.x * 4;

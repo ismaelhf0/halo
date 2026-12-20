@@ -1,5 +1,6 @@
 #include "settings.h"
 
+#include "layout.h"
 #include "overlay.h"
 #include "status.h"
 
@@ -8,6 +9,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -34,12 +36,48 @@ int Settings::effectFromName(const QString &name) {
     return -1;
 }
 
+namespace {
+
+struct Preset {
+    const char *name;
+    int brightness, contrast, saturation, warmth, sharpness, shadows, denoise;
+    bool autoLight;
+};
+// The look of each preset. Natural is the camera as it is.
+const Preset kPresets[] = {
+    {"natural", 0, 0, 0, 0, 0, 0, 0, false},
+    {"warm", 4, 6, 10, 30, 10, 0, 0, false},
+    {"cool", 0, 8, -5, -25, 15, 0, 0, false},
+    {"studio", 2, 15, 5, 5, 25, 12, 15, true},
+    {"lowlight", 10, -5, 5, 8, 0, 45, 60, true},
+    {"vivid", 2, 15, 30, 5, 20, 0, 0, false},
+};
+
+}  // namespace
+
+QStringList Settings::presetNames() {
+    QStringList names;
+    for (const Preset &p : kPresets)
+        names << QString::fromLatin1(p.name);
+    return names;
+}
+
+QString Settings::preset() const {
+    for (const Preset &p : kPresets)
+        if (brightness == p.brightness && contrast == p.contrast && saturation == p.saturation && warmth == p.warmth
+            && sharpness == p.sharpness && shadows == p.shadows && denoise == p.denoise && autoLight == p.autoLight)
+            return QString::fromLatin1(p.name);
+    return {};
+}
+
 QJsonObject Settings::toJson() const {
     return {
         {"effect", effectName(effect)},
         {"lastEffect", effectName(lastEffect)},
         {"blur", blur},
         {"picture", picture},
+        {"backgrounds", QJsonArray::fromStringList(backgrounds)},
+        {"background", background},
         {"mirror", mirror},
         {"status", status},
         {"statusText", statusText},
@@ -49,6 +87,25 @@ QJsonObject Settings::toJson() const {
         {"statusSize", statusSize},
         {"autoAway", autoAway},
         {"focusEndsAt", double(focusEndsAt)},
+        {"layout", layout},
+        {"bubbleSize", bubbleSize},
+        {"bubbleCorner", bubbleCorner},
+        {"pointer", pointer},
+        {"screenToken", screenToken},
+        {"brightness", brightness},
+        {"contrast", contrast},
+        {"saturation", saturation},
+        {"warmth", warmth},
+        {"sharpness", sharpness},
+        {"shadows", shadows},
+        {"flicker", flicker},
+        {"denoise", denoise},
+        {"autoLight", autoLight},
+        {"edgeTightness", edgeTightness},
+        {"steadiness", steadiness},
+        {"dimBackground", dimBackground},
+        // Worked out from the rest; not read back.
+        {"preset", preset()},
         {"width", width},
         {"height", height},
         {"fps", fps},
@@ -70,6 +127,17 @@ Settings Settings::fromJson(const QJsonObject &json) {
         s.lastEffect = Blur;
     s.blur = std::clamp(json.value("blur").toInt(s.blur), 1, 100);
     s.picture = json.value("picture").toString();
+    // An empty list means the starter set isn't made yet; kept empty.
+    if (!json.value("backgrounds").toArray().isEmpty()) {
+        for (const QJsonValue &v : json.value("backgrounds").toArray())
+            if (s.backgrounds.size() < 6)
+                s.backgrounds << v.toString();
+        while (s.backgrounds.size() < 6)
+            s.backgrounds << QString();
+    }
+    s.background = std::clamp(json.value("background").toInt(-1), -1, 5);
+    if (s.background >= 0 && (s.backgrounds.size() <= s.background || s.backgrounds[s.background].isEmpty()))
+        s.background = -1;
     s.mirror = json.value("mirror").toBool(s.mirror);
     const QString st = json.value("status").toString();
     if (st == QLatin1String("custom") || status::find(st))
@@ -86,6 +154,29 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.statusSize = std::clamp(json.value("statusSize").toInt(s.statusSize), 50, 300);
     s.autoAway = json.value("autoAway").toBool(s.autoAway);
     s.focusEndsAt = std::max<qint64>(0, qint64(json.value("focusEndsAt").toDouble(0)));
+    layout::fromName(json.value("layout").toString(), &ok);
+    if (ok)
+        s.layout = layout::name(layout::fromName(json.value("layout").toString()));
+    s.bubbleSize = std::clamp(json.value("bubbleSize").toInt(s.bubbleSize), int(layout::Small), int(layout::Large));
+    overlay::cornerFromName(json.value("bubbleCorner").toString(), &ok);
+    if (ok)
+        s.bubbleCorner = overlay::cornerName(overlay::cornerFromName(json.value("bubbleCorner").toString()));
+    s.pointer = json.value("pointer").toBool(s.pointer);
+    s.screenToken = json.value("screenToken").toString().left(200);
+    s.brightness = std::clamp(json.value("brightness").toInt(0), -100, 100);
+    s.contrast = std::clamp(json.value("contrast").toInt(0), -100, 100);
+    s.saturation = std::clamp(json.value("saturation").toInt(0), -100, 100);
+    s.warmth = std::clamp(json.value("warmth").toInt(0), -100, 100);
+    s.sharpness = std::clamp(json.value("sharpness").toInt(0), 0, 100);
+    s.shadows = std::clamp(json.value("shadows").toInt(0), 0, 100);
+    s.denoise = std::clamp(json.value("denoise").toInt(0), 0, 100);
+    s.autoLight = json.value("autoLight").toBool(false);
+    s.edgeTightness = std::clamp(json.value("edgeTightness").toInt(0), -50, 50);
+    s.steadiness = std::clamp(json.value("steadiness").toInt(50), 0, 100);
+    s.dimBackground = std::clamp(json.value("dimBackground").toInt(0), 0, 100);
+    const QString flicker = json.value("flicker").toString();
+    if (flicker == QLatin1String("50") || flicker == QLatin1String("60"))
+        s.flicker = flicker;
     // Even sizes, within what a webcam app accepts.
     s.width = std::clamp(json.value("width").toInt(s.width), 320, 1920) & ~1;
     s.height = std::clamp(json.value("height").toInt(s.height), 240, 1080) & ~1;
@@ -139,9 +230,88 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
         if (!v.isEmpty() && !QFileInfo(v).isFile())
             return QStringLiteral("no picture at %1").arg(v);
         picture = v.isEmpty() ? QString() : QFileInfo(v).absoluteFilePath();
+        background = int(backgrounds.indexOf(picture));
         if (!picture.isEmpty()) {
             effect = lastEffect = Picture;
         }
+        return {};
+    }
+    if (key == QLatin1String("background")) {
+        // A slot, 1..6 as people count, or a step through the filled ones.
+        QList<int> filled;
+        for (int i = 0; i < backgrounds.size(); ++i)
+            if (!backgrounds[i].isEmpty())
+                filled << i;
+        const QString l = v.toLower();
+        int slot;
+        if (l == QLatin1String("next") || l == QLatin1String("previous") || l == QLatin1String("prev")) {
+            if (filled.isEmpty())
+                return QStringLiteral("no backgrounds yet; add one first");
+            const int at = filled.indexOf(background);
+            const int step = l == QLatin1String("next") ? 1 : -1;
+            slot = filled[at < 0 ? 0 : (at + step + filled.size()) % filled.size()];
+        } else {
+            bool ok = false;
+            slot = v.toInt(&ok) - 1;
+            if (!ok || slot < 0 || slot >= 6)
+                return QStringLiteral("background takes a slot from 1 to 6, next or previous");
+            if (!filled.contains(slot))
+                return QStringLiteral("background slot %1 is empty").arg(slot + 1);
+        }
+        background = slot;
+        picture = backgrounds[slot];
+        effect = lastEffect = Picture;
+        return {};
+    }
+    struct Tune { const char *key; int *value; int low, high, reset; };
+    for (const Tune &t : {Tune{"brightness", &brightness, -100, 100, 0}, Tune{"contrast", &contrast, -100, 100, 0},
+                          Tune{"saturation", &saturation, -100, 100, 0}, Tune{"warmth", &warmth, -100, 100, 0},
+                          Tune{"sharpness", &sharpness, 0, 100, 0}, Tune{"shadows", &shadows, 0, 100, 0},
+                          Tune{"denoise", &denoise, 0, 100, 0}, Tune{"edgeTightness", &edgeTightness, -50, 50, 0},
+                          Tune{"steadiness", &steadiness, 0, 100, 50}, Tune{"dimBackground", &dimBackground, 0, 100, 0}}) {
+        if (key != QLatin1String(t.key))
+            continue;
+        bool ok = false;
+        const int n = v.toInt(&ok);
+        if (v.toLower() == QLatin1String("reset")) {
+            *t.value = t.reset;
+            return {};
+        }
+        if (!ok || n < t.low || n > t.high)
+            return QStringLiteral("%1 takes %2 to %3, or reset").arg(key).arg(t.low).arg(t.high);
+        *t.value = n;
+        return {};
+    }
+    if (key == QLatin1String("tuning")) {
+        if (v.toLower() != QLatin1String("reset"))
+            return QStringLiteral("tuning takes reset");
+        brightness = contrast = saturation = warmth = sharpness = shadows = denoise = 0;
+        autoLight = false;
+        return {};
+    }
+    if (key == QLatin1String("autoLight"))
+        return boolean(&autoLight);
+    if (key == QLatin1String("preset")) {
+        for (const Preset &p : kPresets) {
+            if (v.toLower() != QLatin1String(p.name))
+                continue;
+            brightness = p.brightness;
+            contrast = p.contrast;
+            saturation = p.saturation;
+            warmth = p.warmth;
+            sharpness = p.sharpness;
+            shadows = p.shadows;
+            denoise = p.denoise;
+            autoLight = p.autoLight;
+            return {};
+        }
+        return QStringLiteral("preset takes %1").arg(presetNames().join(", "));
+    }
+    if (key == QLatin1String("flicker")) {
+        const QString l = QString(v.toLower()).remove(QStringLiteral("hz")).trimmed();
+        if (l != QLatin1String("50") && l != QLatin1String("60") && l != QLatin1String("off"))
+            return QStringLiteral("flicker takes 50, 60 or off");
+        flicker = l;
         return {};
     }
     if (key == QLatin1String("mirror"))
@@ -198,6 +368,35 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
         statusCorner = overlay::cornerName(corner);
         return {};
     }
+    if (key == QLatin1String("layout")) {
+        bool ok = false;
+        const layout::Kind kind = layout::fromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("layout takes camera, screen, bubble or side");
+        layout = layout::name(kind);
+        return {};
+    }
+    if (key == QLatin1String("bubbleSize")) {
+        int size = layout::bubbleSizeFromName(v);
+        if (size == 0) {
+            bool ok = false;
+            size = QString(v).remove('%').toInt(&ok);
+            if (!ok || size < layout::Small || size > layout::Large)
+                return QStringLiteral("bubbleSize takes small, medium, large or %1 to %2 (percent)").arg(int(layout::Small)).arg(int(layout::Large));
+        }
+        bubbleSize = size;
+        return {};
+    }
+    if (key == QLatin1String("bubbleCorner")) {
+        bool ok = false;
+        const overlay::Corner corner = overlay::cornerFromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("bubbleCorner takes top-left, top-right, bottom-left or bottom-right");
+        bubbleCorner = overlay::cornerName(corner);
+        return {};
+    }
+    if (key == QLatin1String("pointer"))
+        return boolean(&pointer);
     if (key == QLatin1String("focus")) {
         const QString l = v.toLower();
         if (l == QLatin1String("off") || l == QLatin1String("stop") || l == QLatin1String("0")) {
