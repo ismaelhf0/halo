@@ -101,9 +101,10 @@ private slots:
         QCOMPARE(s.blur, 100);
         QCOMPARE(s.width, 320);
         QCOMPARE(s.fps, 5);
-        QCOMPARE(s.label, QStringLiteral("Halo Camera"));
+        QCOMPARE(s.label, QStringLiteral("Halo"));
         // The first builds' label is the real camera's name: never kept.
-        QCOMPARE(Settings::fromJson({{"label", "FaceTime HD Camera"}}).label, QStringLiteral("Halo Camera"));
+        QCOMPARE(Settings::fromJson({{"label", "FaceTime HD Camera"}}).label, QStringLiteral("Halo"));
+        QCOMPARE(Settings::fromJson({{"label", "Halo Camera"}}).label, QStringLiteral("Halo"));
     }
 
     void settingsToggleBringsBackTheLastEffect() {

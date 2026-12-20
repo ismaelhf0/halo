@@ -40,12 +40,13 @@ ApplicationWindow {
         onTriggered: win.now = Date.now()
     }
 
-    // The preview reads the camera only while the window is on screen, so a
-    // minimized or closed window lets the camera go back to sleep.
+    // The preview reads the camera only while this window has the focus:
+    // the Mac has one camera, and a preview left open on another workspace
+    // must never keep it from a call that picked the real camera.
     Binding {
         target: backend
         property: "previewWanted"
-        value: win.visible && win.visibility !== Window.Minimized
+        value: win.visible && win.active && win.visibility !== Window.Minimized
     }
 
     function notify(text) {
@@ -156,7 +157,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
                         Label {
                             text: backend.watchers.length > 0 ? qsTr("Seen in %1").arg(backend.watchers.join(", "))
-                                                              : qsTr("In your call app, pick “%1”").arg(win.s.label || "Halo Camera")
+                                                              : qsTr("In your call app, pick “%1”").arg(win.s.label || "Halo")
                             color: backend.watchers.length > 0 ? theme.foreground : win.muted
                             elide: Text.ElideRight
                             Layout.maximumWidth: 320
@@ -181,7 +182,8 @@ ApplicationWindow {
                         Label {
                             anchors.centerIn: parent
                             visible: !backend.previewing && win.live && win.st.output === "ok"
-                            text: qsTr("Starting the preview…")
+                            text: win.active ? qsTr("Starting the preview…")
+                                             : qsTr("Preview paused while Halo isn't in front, so the camera stays free")
                             color: win.muted
                         }
 
@@ -205,7 +207,7 @@ ApplicationWindow {
                                 visible: win.live && win.st.output !== undefined && win.st.output !== "ok"
                                 tone: theme.colors.yellow || "#e5c07b"
                                 text: qsTr("There's no camera named “%1” for apps to pick yet. Run halo doctor in a terminal to see how to add it.")
-                                          .arg(win.s.label || "Halo Camera")
+                                          .arg(win.s.label || "Halo")
                             }
                             Banner {
                                 visible: win.live && !!win.st.safeMode

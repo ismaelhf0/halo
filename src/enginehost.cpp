@@ -32,12 +32,15 @@ std::unique_ptr<Engine> buildEngine(const EngineHost::Options &options, QObject 
 
     Engine::Parts parts;
     parts.source = std::make_unique<V4l2Camera>(settings.camera);
-    // Two doors to one picture: the PipeWire node for apps that use
-    // PipeWire (Discord, browsers), and the v4l2loopback device for apps
-    // that open /dev/video* themselves. Either works without the other.
+    // One extra camera, "Halo", as a PipeWire node: what Discord and browsers
+    // list, beside the real camera and without touching it. The /dev/video
+    // device is written only when one is named in the settings, for apps
+    // that open devices themselves: an unnamed one would be found by its
+    // label and could add a second entry to call apps' lists.
     std::vector<std::unique_ptr<FrameSink>> outputs;
-    outputs.push_back(std::make_unique<Loopback>(settings.label, settings.output));
     outputs.push_back(std::make_unique<PipeWireCamera>(settings.label, settings.fps));
+    if (!settings.output.isEmpty())
+        outputs.push_back(std::make_unique<Loopback>(settings.label, settings.output));
     parts.sink = std::make_unique<TeeSink>(std::move(outputs));
     if (!safeMode) {
         QFile model(QStringLiteral(":/model/pphumanseg.onnx"));

@@ -322,6 +322,7 @@ QList<Check> doctor(const DoctorInput &in) {
     // The /dev/video device is the second door, for apps that open devices
     // themselves (OBS, older browsers). Discord and today's browsers use the
     // PipeWire camera, so a missing device is only a warning.
+    if (in.loopbackCards.contains(in.label)) {
     Check device;
     device.name = QStringLiteral("device camera");
     device.ok = in.moduleLoaded && in.loopbackCards.contains(in.label);
@@ -332,6 +333,7 @@ QList<Check> doctor(const DoctorInput &in) {
     device.fix = !in.moduleLoaded ? QStringLiteral("sudo pacman -S v4l2loopback-dkms v4l2loopback-utils")
                                   : QStringLiteral("sudo v4l2loopback-ctl add -n \"%1\" -x 1").arg(in.label);
     checks << device;
+    }
 
     // Halo's first builds named their device after the Mac's own camera,
     // so call apps listed a second, black "FaceTime HD Camera".

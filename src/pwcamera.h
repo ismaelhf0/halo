@@ -27,7 +27,7 @@ struct spa_hook;
 class PipeWireCamera : public FrameSink {
 public:
     // `nodeName` is PipeWire's id for the node ("halo-camera"); `label` is
-    // what apps list ("Halo Camera").
+    // what apps list ("Halo").
     PipeWireCamera(QString label, int fps, QString nodeName = QStringLiteral("halo-camera"));
     ~PipeWireCamera() override;
 

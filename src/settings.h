@@ -38,9 +38,9 @@ struct Settings {
     int fps = 30;
     QString camera;  // a /dev/video path, or empty to find the Mac's camera
     QString output;  // a /dev/video path, or empty to find it by label
-    // The name call apps list. Not "FaceTime HD Camera": the Mac's own camera
-    // has that name, and two cameras with one name can't be told apart.
-    QString label = QStringLiteral("Halo Camera");
+    // The name call apps list, beside the Mac's own camera, which is never
+    // renamed, hidden or changed.
+    QString label = QStringLiteral("Halo");
 
     bool operator==(const Settings &) const = default;
 
