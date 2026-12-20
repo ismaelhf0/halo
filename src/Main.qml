@@ -156,7 +156,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
                         Label {
                             text: backend.watchers.length > 0 ? qsTr("Seen in %1").arg(backend.watchers.join(", "))
-                                                              : qsTr("No app is using it")
+                                                              : qsTr("In your call app, pick “%1”").arg(win.s.label || "Halo Camera")
                             color: backend.watchers.length > 0 ? theme.foreground : win.muted
                             elide: Text.ElideRight
                             Layout.maximumWidth: 320
@@ -205,7 +205,7 @@ ApplicationWindow {
                                 visible: win.live && win.st.output !== undefined && win.st.output !== "ok"
                                 tone: theme.colors.yellow || "#e5c07b"
                                 text: qsTr("There's no camera named “%1” for apps to pick yet. Run halo doctor in a terminal to see how to add it.")
-                                          .arg(win.s.label || "FaceTime HD Camera")
+                                          .arg(win.s.label || "Halo Camera")
                             }
                             Banner {
                                 visible: win.live && !!win.st.safeMode

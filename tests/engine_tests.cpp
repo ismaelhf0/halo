@@ -101,7 +101,9 @@ private slots:
         QCOMPARE(s.blur, 100);
         QCOMPARE(s.width, 320);
         QCOMPARE(s.fps, 5);
-        QCOMPARE(s.label, QStringLiteral("FaceTime HD Camera"));
+        QCOMPARE(s.label, QStringLiteral("Halo Camera"));
+        // The first builds' label is the real camera's name: never kept.
+        QCOMPARE(Settings::fromJson({{"label", "FaceTime HD Camera"}}).label, QStringLiteral("Halo Camera"));
     }
 
     void settingsToggleBringsBackTheLastEffect() {
@@ -139,9 +141,13 @@ private slots:
         };
         QCOMPARE(devices::pickCamera(nodes), QStringLiteral("/dev/video0"));
         // Another app's loopback is never taken.
-        QCOMPARE(devices::pickOutput(nodes, "FaceTime HD Camera"), QString());
-        nodes << devices::Node{"/dev/video43", "FaceTime HD Camera", "v4l2 loopback", true, false};
-        QCOMPARE(devices::pickOutput(nodes, "FaceTime HD Camera"), QStringLiteral("/dev/video43"));
+        QCOMPARE(devices::pickOutput(nodes, "Halo Camera"), QString());
+        // The real camera can carry the same card name as ours; only a
+        // loopback is ever written.
+        nodes[0].card = "Halo Camera";
+        QCOMPARE(devices::pickOutput(nodes, "Halo Camera"), QString());
+        nodes << devices::Node{"/dev/video43", "Halo Camera", "v4l2 loopback", true, false};
+        QCOMPARE(devices::pickOutput(nodes, "Halo Camera"), QStringLiteral("/dev/video43"));
         QCOMPARE(devices::pickCamera(nodes, "/dev/video99"), QStringLiteral("/dev/video0"));
     }
 
@@ -150,8 +156,8 @@ private slots:
     void doctorFlagsTwoModuleConfigs() {
         cli::DoctorInput in;
         in.moduleLoaded = true;
-        in.label = "FaceTime HD Camera";
-        in.loopbackCards = {"FaceTime HD Camera"};
+        in.label = "Halo Camera";
+        in.loopbackCards = {"Halo Camera"};
         in.camera = "/dev/video0";
         in.modprobeFiles = {"/etc/modprobe.d/a.conf", "/etc/modprobe.d/b.conf"};
         bool sawConflict = false, sawEngine = false;

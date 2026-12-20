@@ -93,7 +93,8 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.camera = json.value("camera").toString();
     s.output = json.value("output").toString();
     const QString label = json.value("label").toString().trimmed();
-    if (!label.isEmpty())
+    // The first builds used the real camera's own name; it is taken.
+    if (!label.isEmpty() && label != QLatin1String("FaceTime HD Camera"))
         s.label = label.left(31);  // V4L2's card name holds 31 bytes
     return s;
 }
