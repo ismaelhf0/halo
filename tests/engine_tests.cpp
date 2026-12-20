@@ -169,6 +169,31 @@ private slots:
         QVERIFY(sawEngine);
     }
 
+    void doctorNeedsNoDeviceWithPipeWire() {
+        cli::DoctorInput in;
+        in.label = "Halo Camera";
+        in.camera = "/dev/video0";
+        in.serviceEnabled = "enabled";
+        in.engine = QJsonObject{{"ok", true}, {"state", QJsonObject{{"output", "ok"}, {"pipewire", "ok"}}}};
+        // No v4l2loopback at all: a warning, and everything still works.
+        bool allWork = true, sawPipeWire = false;
+        for (const cli::Check &c : cli::doctor(in)) {
+            allWork = allWork && (c.ok || c.warning);
+            if (c.name == "PipeWire camera") { sawPipeWire = true; QVERIFY(c.ok); }
+        }
+        QVERIFY(allWork);
+        QVERIFY(sawPipeWire);
+        // The first builds' device, named after the real camera, is flagged
+        // with the command that removes it.
+        in.moduleLoaded = true;
+        in.loopbackCards = {"FaceTime HD Camera"};
+        in.loopbackDevices = {"/dev/video1"};
+        bool sawOld = false;
+        for (const cli::Check &c : cli::doctor(in))
+            if (c.name == "old camera") { sawOld = true; QVERIFY(c.warning); QCOMPARE(c.fix, QStringLiteral("sudo v4l2loopback-ctl delete /dev/video1")); }
+        QVERIFY(sawOld);
+    }
+
     // --- the engine ---------------------------------------------------
 
     void standsByWithNobodyWatching() {

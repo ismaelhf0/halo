@@ -23,6 +23,7 @@ QJsonObject EngineState::toJson() const {
         {"output", output},
         {"outputDetail", outputDetail},
         {"outputDevice", outputDevice},
+        {"pipewire", pipewire},
         {"level", level},
         {"readers", QJsonArray::fromStringList(readers)},
         {"fps", fps},
@@ -40,6 +41,7 @@ EngineState EngineState::fromJson(const QJsonObject &json) {
     s.output = json.value("output").toString(s.output);
     s.outputDetail = json.value("outputDetail").toString();
     s.outputDevice = json.value("outputDevice").toString();
+    s.pipewire = json.value("pipewire").toString();
     s.level = json.value("level").toString(s.level);
     for (const QJsonValue &v : json.value("readers").toArray())
         s.readers << v.toString();
@@ -354,8 +356,9 @@ void Engine::outputLoop() {
         auto now = Clock::now();
 
         // The virtual camera: looked for again every few seconds while it's
-        // missing, so setting it up while Halo runs just works.
-        if (!sink.isOpen() && (lastOutputTry == Clock::time_point{} || now - lastOutputTry >= std::chrono::milliseconds(m_timing.outputRetryMs))) {
+        // missing, so setting it up while Halo runs just works. With several
+        // outputs, the ones still missing are tried while the others write.
+        if (!sink.complete() && (lastOutputTry == Clock::time_point{} || now - lastOutputTry >= std::chrono::milliseconds(m_timing.outputRetryMs))) {
             lastOutputTry = now;
             QString state, detail;
             const bool ok = sink.open(m_size, &state, &detail);
@@ -363,6 +366,7 @@ void Engine::outputLoop() {
                 s.output = ok ? QStringLiteral("ok") : state;
                 s.outputDetail = ok ? QString() : detail;
                 s.outputDevice = sink.device();
+                s.pipewire = sink.pipewireState();
             });
             composedOnce = false;
         }

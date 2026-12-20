@@ -1,5 +1,8 @@
 #include "enginehost.h"
 
+#include "pwcamera.h"
+#include "tee.h"
+
 #include "camera.h"
 #include "crashguard.h"
 #include "loopback.h"
@@ -29,7 +32,13 @@ std::unique_ptr<Engine> buildEngine(const EngineHost::Options &options, QObject 
 
     Engine::Parts parts;
     parts.source = std::make_unique<V4l2Camera>(settings.camera);
-    parts.sink = std::make_unique<Loopback>(settings.label, settings.output);
+    // Two doors to one picture: the PipeWire node for apps that use
+    // PipeWire (Discord, browsers), and the v4l2loopback device for apps
+    // that open /dev/video* themselves. Either works without the other.
+    std::vector<std::unique_ptr<FrameSink>> outputs;
+    outputs.push_back(std::make_unique<Loopback>(settings.label, settings.output));
+    outputs.push_back(std::make_unique<PipeWireCamera>(settings.label, settings.fps));
+    parts.sink = std::make_unique<TeeSink>(std::move(outputs));
     if (!safeMode) {
         QFile model(QStringLiteral(":/model/pphumanseg.onnx"));
         auto segmenter = std::make_unique<Segmenter>();

@@ -46,6 +46,20 @@ public:
     virtual QStringList readers() = 0;
     // Sleeps until an app opens or closes the virtual camera, or `ms` pass.
     virtual void waitForReaders(int ms) = 0;
+
+    // Open, and everything it writes to is open. A sink made of several
+    // outputs can be open (writing to some) but not complete; the engine
+    // keeps trying to open the rest.
+    virtual bool complete() const { return isOpen(); }
+    // A file descriptor that becomes readable when the readers may have
+    // changed, for waiting on several sinks at once; -1 for none.
+    virtual int readersFd() const { return -1; }
+    // Whether readers() wants to be asked again soon even without an event
+    // (it is letting a burst of opens settle).
+    virtual bool rescanPending() const { return false; }
+    // How the PipeWire camera is doing, for sinks that have one: "ok",
+    // "waiting" (no PipeWire yet) or why it failed. Empty for none.
+    virtual QString pipewireState() const { return {}; }
 };
 
 // Finds the person in a frame.

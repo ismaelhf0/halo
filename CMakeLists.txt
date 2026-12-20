@@ -12,6 +12,9 @@ endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs dnn)
+find_package(PkgConfig REQUIRED)
+# PipeWire: Halo's camera as a node that Discord and browsers list.
+pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 # The person-segmentation model (PP-HumanSeg from OpenCV Zoo, Apache-2.0,
 # 6.2 MB) is compiled into the binary, so the app runs with nothing to
@@ -45,7 +48,7 @@ list(REMOVE_ITEM halo_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(halo_core STATIC ${halo_sources})
 target_include_directories(halo_core PUBLIC src)
 target_link_libraries(halo_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus ${OpenCV_LIBS})
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus ${OpenCV_LIBS} PkgConfig::PIPEWIRE)
 target_compile_options(halo_core PUBLIC -Wall -Wextra)
 target_compile_definitions(halo_core PUBLIC HALO_VERSION="${PROJECT_VERSION}")
 

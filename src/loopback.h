@@ -27,6 +27,8 @@ public:
     bool writeAgain() override;
     QStringList readers() override;
     void waitForReaders(int ms) override;
+    int readersFd() const override { return m_inotify; }
+    bool rescanPending() const override { return m_rescan; }
 
 private:
     bool writeBuffer();

@@ -57,7 +57,11 @@ void Backend::setPreviewWanted(bool wanted) {
 }
 
 void Backend::updatePreview() {
-    const QString device = m_state.value("outputDevice").toString();
+    // The PipeWire node when the engine has one, as Discord reads it; the
+    // loopback device otherwise.
+    const QString device = m_state.value("pipewire").toString() == QLatin1String("ok")
+                               ? QStringLiteral("pipewire:halo-camera")
+                               : m_state.value("outputDevice").toString();
     const bool on = m_previewWanted && m_client.connected() && m_state.value("output").toString() == QLatin1String("ok") && !device.isEmpty();
     m_feed.setSource(device, on);
     if (on != m_previewing) {
@@ -106,7 +110,8 @@ void Backend::onMessage(const QJsonObject &message) {
     }
     const QVariantMap settings = message.value("settings").toObject().toVariantMap();
     const QVariantMap state = message.value("state").toObject().toVariantMap();
-    const bool outputMoved = state.value("output") != m_state.value("output") || state.value("outputDevice") != m_state.value("outputDevice");
+    const bool outputMoved = state.value("output") != m_state.value("output") || state.value("outputDevice") != m_state.value("outputDevice")
+                            || state.value("pipewire") != m_state.value("pipewire");
     if (settings == m_settings && state == m_state)
         return;
     m_settings = settings;

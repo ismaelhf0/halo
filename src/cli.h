@@ -32,6 +32,7 @@ struct Check {
 struct DoctorInput {
     bool moduleLoaded = false;
     QStringList loopbackCards;  // card names of every v4l2loopback node
+    QStringList loopbackDevices; // their paths, in the same order
     QString label;              // the one Halo writes
     QString camera;             // the camera found, or empty
     QStringList modprobeFiles;  // files setting "options v4l2loopback"

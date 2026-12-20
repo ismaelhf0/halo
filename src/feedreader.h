@@ -19,7 +19,8 @@ public:
     explicit FeedReader(QObject *parent = nullptr);
     ~FeedReader() override;
 
-    // Reads `device` while `active`; either may change at any time.
+    // Reads `device` while `active`; either may change at any time. A
+    // device of "pipewire:<node name>" reads that PipeWire node instead.
     void setSource(const QString &device, bool active);
     // The newest frame, or a null image if none came since the last call.
     // Safe from any thread (the render thread calls it).
@@ -31,6 +32,13 @@ signals:
 
 private:
     void run(QString device);
+    void runPipeWire(const QString &node);
+
+public:
+    // Called from PipeWire's callbacks, on the reader's thread.
+    void publish(const QImage &image);
+
+private:
     void stop();
 
     QString m_device;

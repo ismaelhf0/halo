@@ -28,6 +28,8 @@ struct EngineState {
     QString output = QStringLiteral("missing");
     QString outputDetail;
     QString outputDevice;
+    // The PipeWire camera: "ok", "waiting", or why it failed.
+    QString pipewire;
     // See ladder::name, plus "standby" and "away" (the away card is up).
     QString level = QStringLiteral("card");
     QStringList readers;                     // the apps watching, "Discord"

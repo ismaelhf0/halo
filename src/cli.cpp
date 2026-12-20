@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSocketNotifier>
 #include <QThread>
 
@@ -105,7 +106,12 @@ QString describe(const QJsonObject &reply) {
         readers << v.toString();
     QStringList lines;
     lines << QStringLiteral("camera   %1 %2").arg(st.value("camera").toString(), st.value("cameraDevice").toString()).trimmed();
-    lines << QStringLiteral("output   %1 %2").arg(st.value("output").toString(), st.value("outputDevice").toString()).trimmed();
+    QStringList doors;
+    if (!st.value("outputDevice").toString().isEmpty())
+        doors << st.value("outputDevice").toString();
+    if (st.value("pipewire").toString() == QLatin1String("ok"))
+        doors << QStringLiteral("PipeWire");
+    lines << QStringLiteral("output   %1 %2").arg(st.value("output").toString(), doors.join(QStringLiteral(" + "))).trimmed();
     lines << QStringLiteral("showing  %1").arg(st.value("level").toString());
     lines << QStringLiteral("effect   %1 (blur %2%3)")
                  .arg(s.value("effect").toString())
@@ -210,7 +216,10 @@ int runDoctor(const QStringList &args) {
     const QList<devices::Node> nodes = devices::scan();
     for (const devices::Node &n : nodes)
         if (devices::isLoopback(n))
+        {
             in.loopbackCards << n.card;
+            in.loopbackDevices << n.path;
+        }
     const Settings settings = Settings::load(Settings::defaultPath());
     in.label = settings.label;
     in.camera = devices::pickCamera(nodes, settings.camera);
@@ -310,20 +319,32 @@ int run(const QStringList &args) {
 QList<Check> doctor(const DoctorInput &in) {
     QList<Check> checks;
 
-    Check module;
-    module.name = QStringLiteral("virtual camera driver");
-    module.ok = in.moduleLoaded;
-    module.detail = in.moduleLoaded ? QStringLiteral("v4l2loopback is loaded") : QStringLiteral("v4l2loopback isn't loaded");
-    module.fix = QStringLiteral("sudo pacman -S v4l2loopback-dkms, then halo setup");
-    checks << module;
-
+    // The /dev/video device is the second door, for apps that open devices
+    // themselves (OBS, older browsers). Discord and today's browsers use the
+    // PipeWire camera, so a missing device is only a warning.
     Check device;
-    device.name = QStringLiteral("Halo's camera");
-    device.ok = in.loopbackCards.contains(in.label);
-    device.detail = device.ok ? QStringLiteral("\"%1\" exists").arg(in.label)
-                              : QStringLiteral("no virtual camera named \"%1\"").arg(in.label);
-    device.fix = QStringLiteral("halo setup");
+    device.name = QStringLiteral("device camera");
+    device.ok = in.moduleLoaded && in.loopbackCards.contains(in.label);
+    device.warning = !device.ok;
+    device.detail = device.ok ? QStringLiteral("\"%1\" exists, for apps that open /dev/video themselves").arg(in.label)
+                  : !in.moduleLoaded ? QStringLiteral("v4l2loopback isn't loaded; only apps that open /dev/video themselves need it")
+                                     : QStringLiteral("no device named \"%1\"; only apps that open /dev/video themselves need it").arg(in.label);
+    device.fix = !in.moduleLoaded ? QStringLiteral("sudo pacman -S v4l2loopback-dkms v4l2loopback-utils")
+                                  : QStringLiteral("sudo v4l2loopback-ctl add -n \"%1\" -x 1").arg(in.label);
     checks << device;
+
+    // Halo's first builds named their device after the Mac's own camera,
+    // so call apps listed a second, black "FaceTime HD Camera".
+    for (int i = 0; i < in.loopbackCards.size(); ++i) {
+        if (in.loopbackCards[i] != QLatin1String("FaceTime HD Camera"))
+            continue;
+        Check old;
+        old.name = QStringLiteral("old camera");
+        old.warning = true;
+        old.detail = QStringLiteral("%1 is still named \"FaceTime HD Camera\", so apps list a black camera by that name").arg(in.loopbackDevices.value(i));
+        old.fix = QStringLiteral("sudo v4l2loopback-ctl delete %1").arg(in.loopbackDevices.value(i));
+        checks << old;
+    }
 
     // The bug that broke the camera once: two packages each set the module's
     // options, and only one file wins.
@@ -358,10 +379,18 @@ QList<Check> doctor(const DoctorInput &in) {
         Check output;
         output.name = QStringLiteral("writing");
         output.ok = st.value("output").toString() == QLatin1String("ok");
-        output.detail = output.ok ? st.value("outputDevice").toString()
+        output.detail = output.ok ? QStringList{st.value("outputDevice").toString(), st.value("pipewire").toString() == QLatin1String("ok") ? QStringLiteral("PipeWire") : QString()}.filter(QRegularExpression(".")).join(QStringLiteral(" and "))
                                   : st.value("output").toString() + ": " + st.value("outputDetail").toString();
-        output.fix = QStringLiteral("halo setup");
+        output.fix = QStringLiteral("journalctl --user -u halo");
         checks << output;
+
+        Check pipewire;
+        pipewire.name = QStringLiteral("PipeWire camera");
+        pipewire.ok = st.value("pipewire").toString() == QLatin1String("ok");
+        pipewire.detail = pipewire.ok ? QStringLiteral("\"%1\" is listed for Discord and browsers").arg(in.label)
+                                      : st.value("pipewire").toString();
+        pipewire.fix = QStringLiteral("systemctl --user restart pipewire wireplumber halo");
+        checks << pipewire;
 
         Check effects;
         effects.name = QStringLiteral("effects");
