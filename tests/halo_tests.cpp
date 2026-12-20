@@ -14,7 +14,11 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "enginehost.h"
+#include "fakes.h"
+#include "feedview.h"
 #include "theme.h"
+#include "status.h"
 #include "translator.h"
 
 namespace {
@@ -185,12 +189,18 @@ class HaloTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        qmlRegisterType<FeedView>("Halo", 1, 0, "FeedView");
+    }
 
-    void primaryActionCounts() {
-        Backend backend;
-        backend.primaryAction();
-        QCOMPARE(backend.count(), 1);
+    void backendLeavesItsOwnPreviewOutOfTheWatchers() {
+        QTemporaryDir dir;
+        Backend backend(dir.filePath("none.sock"));
+        QVERIFY(!backend.connected());
+        QVERIFY(backend.watchers().isEmpty());
+        QCOMPARE(backend.presets().size(), int(status::presets().size()));
+        QCOMPARE(backend.presets().first().toMap().value("id").toString(), QStringLiteral("brb"));
     }
 
     void themeFallsBack() {
@@ -380,13 +390,12 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
-    void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language and theme, so the test never depends on the desktop's.
+    void windowSaysWhenTheEngineIsOff() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend;
+        Backend backend(dir.filePath("nobody-home.sock"));
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -400,29 +409,98 @@ private slots:
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *banner = item(window->contentItem(), "engineBanner");
+        QVERIFY(banner);
+        QVERIFY(banner->isVisible());
+        QCOMPARE(item(window->contentItem(), "engineState")->property("text").toString(), QStringLiteral("engine off"));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowDrivesTheEngine() {
+        // A temp language and theme, so the test never depends on the
+        // desktop's, and a real engine on fake parts behind the socket.
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+
+        EngineHost::Options options;
+        options.settingsPath = dir.filePath("settings.json");
+        options.socketPath = dir.filePath("control.sock");
+        options.crashFile = dir.filePath("starts");
+        fakes::Rig rig = fakes::makeRig();
+        fakes::FakeSink *sink = rig.sink;
+        Engine *engine = rig.engine.get();
+        EngineHost host(options, std::move(rig.engine));
+        QString error;
+        QVERIFY2(host.start(&error), qPrintable(error));
+        Backend backend(options.socketPath);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.connected() && !backend.settings().isEmpty(), 3000);
+
+        QQmlApplicationEngine qml;
+        QStringList warnings;
+        connect(&qml, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &e : errors)
+                warnings << e.toString();
+        });
+        qml.rootContext()->setContextProperty("translator", &translator);
+        qml.rootContext()->setContextProperty("theme", &theme);
+        qml.rootContext()->setContextProperty("backend", &backend);
+        qml.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!qml.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
         QVERIFY(QTest::qWaitForWindowExposed(window));
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
+        QQuickItem *root = window->contentItem();
+        QVERIFY(!item(root, "engineBanner")->isVisible());
 
-        auto *count = item(window->contentItem(), "count");
-        QVERIFY(count);
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("1 press"));
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("2 presses"));
-        QCOMPARE(backend.count(), 2);
+        // F flips the text, and the window shows it flipped.
+        QTest::keyClick(window, Qt::Key_F);
+        QTRY_VERIFY_WITH_TIMEOUT(engine->settings().flipText, 2000);
+        QTRY_VERIFY(item(root, "flip")->property("on").toBool());
+        QTRY_VERIFY(item(root, "toast")->property("shown").toBool());
 
-        // The caption reads on the accent: black on the fallback yellow.
-        auto *button = item(window->contentItem(), "countButton");
-        QVERIFY(button);
-        QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                 theme.accentForeground());
+        // A preset, clicked.
+        QQuickItem *deepwork = item(root, "preset_deepwork");
+        QVERIFY(deepwork);
+        QTest::mouseClick(window, Qt::LeftButton, {}, deepwork->mapToScene(QPointF(deepwork->width() / 2, deepwork->height() / 2)).toPoint());
+        QTRY_COMPARE_WITH_TIMEOUT(engine->settings().status, QStringLiteral("deepwork"), 2000);
+        QTRY_VERIFY(deepwork->property("on").toBool());
+
+        // B: be right back; the engine shows the away card.
+        QTest::keyClick(window, Qt::Key_B);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->settings().status, QStringLiteral("brb"), 2000);
+
+        // Your own words: T, type, Enter. Single keys don't fire while typing.
+        QTest::keyClick(window, Qt::Key_T);
+        QTRY_VERIFY(item(root, "ownWords")->hasActiveFocus());
+        for (const char c : QByteArray("Fixing bugs"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->settings().statusText, QStringLiteral("Fixing bugs"), 2000);
+        QCOMPARE(engine->settings().status, QStringLiteral("custom"));
+        QVERIFY(engine->settings().flipText);  // the F in "Fixing" didn't flip it back
+
+        // Size, effect, clear.
+        QTest::keyClick(window, Qt::Key_Equal);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->settings().statusSize, 125, 2000);
+        QTest::keyClick(window, Qt::Key_1);
+        QTRY_COMPARE_WITH_TIMEOUT(engine->settings().effect, int(Settings::Off), 2000);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_VERIFY_WITH_TIMEOUT(engine->settings().status.isEmpty(), 2000);
+        QCOMPARE(Settings::load(options.settingsPath).statusSize, 125);
+
+        // The window's preview wants the camera only while it is shown.
+        QVERIFY(backend.previewWanted());
+        Q_UNUSED(sink);
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
         QTRY_VERIFY(help->property("opened").toBool());
-        // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
 

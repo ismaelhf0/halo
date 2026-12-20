@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Halo
-Comment=One line on what it does
-Exec=halo %f
+Comment=Blur, status and away card for your camera, in any call app
+Comment[da]=Slør, status og væk-kort til dit kamera i ethvert opkaldsprogram
+Exec=halo
 Icon=halo
 Terminal=false
-Categories=Utility;
+Categories=AudioVideo;Video;
+Keywords=camera;webcam;blur;background;status;discord;
 StartupWMClass=halo

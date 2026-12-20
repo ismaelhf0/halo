@@ -141,6 +141,12 @@ ControlClient::ControlClient(const QString &path, QObject *parent) : QObject(par
     tryConnect();
 }
 
+ControlClient::~ControlClient() {
+    // The socket disconnects as it is destroyed; that is no news to send to
+    // whoever owns this client, who is being destroyed too.
+    disconnect(&m_socket, nullptr, this, nullptr);
+}
+
 void ControlClient::tryConnect() {
     if (m_socket.state() != QLocalSocket::UnconnectedState || !QFileInfo::exists(m_path))
         return;

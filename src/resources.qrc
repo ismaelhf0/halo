@@ -1,6 +1,11 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="Chip.qml">Chip.qml</file>
+        <file alias="KeyCap.qml">KeyCap.qml</file>
+        <file alias="SectionTitle.qml">SectionTitle.qml</file>
+        <file alias="StatusTag.qml">StatusTag.qml</file>
+        <file alias="Banner.qml">Banner.qml</file>
         <file alias="halo.svg">../share/halo.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>

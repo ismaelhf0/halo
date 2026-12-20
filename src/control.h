@@ -59,6 +59,7 @@ class ControlClient : public QObject {
 
 public:
     explicit ControlClient(const QString &path = control::socketPath(), QObject *parent = nullptr);
+    ~ControlClient() override;
 
     bool connected() const { return m_socket.state() == QLocalSocket::ConnectedState; }
     void send(const QJsonObject &request);

@@ -66,7 +66,7 @@ QString displayName(const QString &process) {
         {"chromium", "Chromium"},     {"firefox", "Firefox"},   {"zoom", "Zoom"},
         {"obs", "OBS"},               {"teams", "Teams"},       {"slack", "Slack"},
         {"pipewire", "PipeWire"},     {"wireplumber", "PipeWire"}, {"ffmpeg", "ffmpeg"},
-        {"brave", "Brave"},           {"signal-desktop", "Signal"},
+        {"brave", "Brave"},           {"signal-desktop", "Signal"}, {"halo", "Halo"},
     };
     if (process.isEmpty())
         return QStringLiteral("?");

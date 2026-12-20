@@ -13,6 +13,7 @@
 
 #include "backend.h"
 #include "cli.h"
+#include "feedview.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -47,6 +48,7 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("halo", QIcon(":/halo.svg")));
 
     QQuickStyle::setStyle("Material");
+    qmlRegisterType<FeedView>("Halo", 1, 0, "FeedView");
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
