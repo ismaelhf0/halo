@@ -25,6 +25,8 @@ struct Settings {
     // Mirrors the status text, for an app that mirrors the picture for the
     // people watching. The video's own mirror never flips the text.
     bool flipText = false;
+    // The status text's size, in percent of the default: 50..300.
+    int statusSize = 100;
     // Shows the away card when nobody has been in the picture for a while.
     bool autoAway = true;
     // When the focus countdown ends, in ms since the epoch; 0 for none.

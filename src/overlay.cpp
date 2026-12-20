@@ -8,6 +8,8 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include <cmath>
+
 namespace overlay {
 
 QString styleName(Style style) {
@@ -84,10 +86,10 @@ cv::Mat toMat(const QImage &image, bool flip) {
 
 }  // namespace
 
-Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const QColor &accent, bool flip) {
+Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const QColor &accent, bool flip, double scale) {
     if (text.trimmed().isEmpty() || frame.empty())
         return {};
-    const int px = std::max(14, frame.height / 24);
+    const int px = std::max(10, int(std::lround(frame.height / 24.0 * scale)));
     const QFont font = textFont(px, QFont::DemiBold);
     const QFontMetrics metrics(font);
     const int margin = std::max(8, frame.height / 30);
@@ -164,11 +166,11 @@ Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const
     return {toMat(image, flip), at};
 }
 
-Layer away(const QString &title, const QString &detail, cv::Size frame, bool flip) {
+Layer away(const QString &title, const QString &detail, cv::Size frame, bool flip, double scale) {
     if (frame.empty())
         return {};
-    const QFont big = textFont(std::max(20, frame.height / 12), QFont::Bold);
-    const QFont small = textFont(std::max(12, frame.height / 30), QFont::Normal);
+    const QFont big = textFont(std::max(14, int(std::lround(frame.height / 12.0 * scale))), QFont::Bold);
+    const QFont small = textFont(std::max(10, int(std::lround(frame.height / 30.0 * scale))), QFont::Normal);
     const QFontMetrics bm(big), sm(small);
     const int gap = big.pixelSize() / 3;
     const int w = std::min(frame.width, std::max(bm.horizontalAdvance(title), sm.horizontalAdvance(detail)) + big.pixelSize());

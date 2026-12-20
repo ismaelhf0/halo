@@ -484,19 +484,19 @@ void Engine::outputLoop() {
         if (away) {
             const QString title = status::awayTitle(settings);
             const QString detail = status::awayDetail(std::chrono::duration_cast<std::chrono::milliseconds>(now - awaySince).count());
-            const QString key = title + '|' + detail + '|' + (settings.flipText ? "f" : "");
+            const QString key = title + '|' + detail + '|' + (settings.flipText ? "f" : "") + QString::number(settings.statusSize);
             if (key != awayKey) {
                 awayKey = key;
-                awayLayer = overlay::away(title, detail, m_size, settings.flipText);
+                awayLayer = overlay::away(title, detail, m_size, settings.flipText, settings.statusSize / 100.0);
             }
             overlayKey = QStringLiteral("away|") + awayKey;
         } else {
             const QString text = status::line(settings, wallNow);
-            const QString key = text + '|' + settings.statusStyle + '|' + settings.statusCorner + '|' + (settings.flipText ? "f" : "") + accent.name();
+            const QString key = text + '|' + settings.statusStyle + '|' + settings.statusCorner + '|' + (settings.flipText ? "f" : "") + accent.name() + QString::number(settings.statusSize);
             if (key != tagKey) {
                 tagKey = key;
                 tagLayer = overlay::tag(text, overlay::styleFromName(settings.statusStyle), overlay::cornerFromName(settings.statusCorner),
-                                        m_size, accent, settings.flipText);
+                                        m_size, accent, settings.flipText, settings.statusSize / 100.0);
             }
             overlayKey = tagKey;
         }

@@ -46,6 +46,7 @@ QJsonObject Settings::toJson() const {
         {"statusStyle", statusStyle},
         {"statusCorner", statusCorner},
         {"flipText", flipText},
+        {"statusSize", statusSize},
         {"autoAway", autoAway},
         {"focusEndsAt", double(focusEndsAt)},
         {"width", width},
@@ -82,6 +83,7 @@ Settings Settings::fromJson(const QJsonObject &json) {
     if (ok)
         s.statusCorner = overlay::cornerName(overlay::cornerFromName(json.value("statusCorner").toString()));
     s.flipText = json.value("flipText").toBool(s.flipText);
+    s.statusSize = std::clamp(json.value("statusSize").toInt(s.statusSize), 50, 300);
     s.autoAway = json.value("autoAway").toBool(s.autoAway);
     s.focusEndsAt = std::max<qint64>(0, qint64(json.value("focusEndsAt").toDouble(0)));
     // Even sizes, within what a webcam app accepts.
@@ -145,6 +147,25 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
         return boolean(&mirror);
     if (key == QLatin1String("flipText"))
         return boolean(&flipText);
+    if (key == QLatin1String("statusSize")) {
+        // A percentage, or a step bigger or smaller from where it is.
+        const QString l = v.toLower();
+        int size;
+        if (l == QLatin1String("bigger") || l == QLatin1String("up") || l == QLatin1String("+"))
+            size = statusSize + 25;
+        else if (l == QLatin1String("smaller") || l == QLatin1String("down") || l == QLatin1String("-"))
+            size = statusSize - 25;
+        else if (l == QLatin1String("reset") || l == QLatin1String("default"))
+            size = 100;
+        else {
+            bool ok = false;
+            size = QString(l).remove('%').toInt(&ok);
+            if (!ok || size < 50 || size > 300)
+                return QStringLiteral("statusSize takes 50 to 300 (percent), bigger, smaller or reset");
+        }
+        statusSize = std::clamp(size, 50, 300);
+        return {};
+    }
     if (key == QLatin1String("autoAway"))
         return boolean(&autoAway);
     if (key == QLatin1String("status")) {

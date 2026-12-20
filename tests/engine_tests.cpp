@@ -438,6 +438,22 @@ private slots:
         QCOMPARE(s.statusCorner, QStringLiteral("top-right"));
     }
 
+    void statusSizeStepsAndStaysInRange() {
+        Settings s;
+        QVERIFY(s.set("statusSize", "bigger").isEmpty());
+        QCOMPARE(s.statusSize, 125);
+        QVERIFY(s.set("statusSize", "300").isEmpty());
+        QVERIFY(s.set("statusSize", "bigger").isEmpty());
+        QCOMPARE(s.statusSize, 300);
+        QVERIFY(s.set("statusSize", "reset").isEmpty());
+        QCOMPARE(s.statusSize, 100);
+        QVERIFY(!s.set("statusSize", "9000").isEmpty());
+        QVERIFY(!s.set("statusSize", "huge").isEmpty());
+        const auto normal = overlay::tag("Deep work", overlay::Style::Pill, overlay::Corner::BottomLeft, cv::Size(640, 360), Qt::yellow, false);
+        const auto big = overlay::tag("Deep work", overlay::Style::Pill, overlay::Corner::BottomLeft, cv::Size(640, 360), Qt::yellow, false, 2.0);
+        QVERIFY(big.bgra.rows > normal.bgra.rows * 3 / 2);
+    }
+
     void countdownReadsLikeAClock() {
         QCOMPARE(status::countdown(59'001), QStringLiteral("1:00"));
         QCOMPARE(status::countdown(61'000), QStringLiteral("1:01"));

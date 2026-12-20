@@ -27,10 +27,11 @@ struct Layer {
 
 // The status tag. `flip` mirrors the drawn text, for an app that mirrors
 // the whole picture for the people watching, so they can read it.
-Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const QColor &accent, bool flip);
+// `scale` sizes the text: 1.0 is the default, about 1/24 of the frame height.
+Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const QColor &accent, bool flip, double scale = 1.0);
 
 // The away card's text, centred: a big title and a smaller line under it.
-Layer away(const QString &title, const QString &detail, cv::Size frame, bool flip);
+Layer away(const QString &title, const QString &detail, cv::Size frame, bool flip, double scale = 1.0);
 
 // Draws `layer` over `bgr`, in place. A layer that falls partly outside the
 // frame is clipped.
