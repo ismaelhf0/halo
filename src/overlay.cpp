@@ -193,6 +193,131 @@ Layer away(const QString &title, const QString &detail, cv::Size frame, bool fli
     return {toMat(image, flip), cv::Point((frame.width - w) / 2, (frame.height - h) / 2)};
 }
 
+namespace {
+
+// Spotify's mark: a green disc with three curved lines.
+void spotifyMark(QPainter &p, const QRectF &box) {
+    const double d = box.width();
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0x1D, 0xB9, 0x54));
+    p.drawEllipse(box);
+    struct Wave { double y, half, width, lift; };
+    const Wave waves[] = {{0.36, 0.31, 0.105, 0.085}, {0.53, 0.27, 0.085, 0.07}, {0.68, 0.23, 0.07, 0.055}};
+    for (const Wave &w : waves) {
+        QPen pen(QColor(0x12, 0x12, 0x12), w.width * d, Qt::SolidLine, Qt::RoundCap);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        const double cx = box.center().x(), y = box.top() + w.y * d;
+        QPainterPath path;
+        path.moveTo(cx - w.half * d, y + 0.02 * d);
+        path.quadTo(cx - 0.02 * d, y - w.lift * d, cx + w.half * d, y + 0.06 * d);
+        p.drawPath(path);
+    }
+}
+
+}  // namespace
+
+Layer nowPlaying(const QString &title, const QString &artist, const QImage &art, bool spotify, double progress, Corner corner,
+                 cv::Size frame, bool flip, double scale, int push, bool column) {
+    if (title.trimmed().isEmpty() || frame.empty())
+        return {};
+    // 1 at 720p and the default size; a card never outgrows the frame.
+    double u = frame.height / 720.0 * scale;
+    if (column)
+        u = std::min(u, frame.height * 0.85 / 400.0);
+    else
+        u = std::min(u, frame.height * 0.45 / 196.0);
+    const int margin = std::max(8, frame.height / 30);
+    const int pad = std::max(6, int(std::lround(14 * u)));
+    const int cover = std::max(32, int(std::lround((column ? 240 : 168) * u)));
+    const QFont titleFont = textFont(std::max(10, int(std::lround((column ? 26 : 30) * u))), QFont::Bold);
+    const QFont artistFont = textFont(std::max(9, int(std::lround((column ? 20 : 22) * u))), QFont::Normal);
+    const QFontMetrics tm(titleFont), am(artistFont);
+    const int mark = artistFont.pixelSize();
+    const int markGap = mark / 2;
+    const bool bar = progress >= 0;
+    const int barH = std::max(2, int(std::lround(5 * u)));
+    const int textH = tm.height() + am.height() + (bar ? pad + barH : 0);
+
+    // Row: the cover, then the words beside it. Column: the cover, then
+    // the words under it, as wide as the cover.
+    int textW;
+    if (column) {
+        textW = cover;
+    } else {
+        const int maxText = std::max(int(120 * u), int(frame.width * 0.42) - cover - 3 * pad);
+        textW = std::clamp(std::max(tm.horizontalAdvance(title), am.horizontalAdvance(artist) + mark + markGap), int(170 * u), maxText);
+    }
+    const QString shownTitle = tm.elidedText(title, Qt::ElideRight, textW);
+    const QString shownArtist = am.elidedText(artist, Qt::ElideRight, textW - mark - markGap);
+    const int cardW = column ? cover + 2 * pad : pad + cover + pad + textW + pad;
+    const int cardH = column ? pad + cover + pad + textH + pad : cover + 2 * pad;
+
+    QImage image(cardW, cardH, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    const double radius = 18 * u;
+    {
+        QPainterPath card;
+        card.addRoundedRect(QRectF(0, 0, cardW, cardH), radius, radius);
+        p.fillPath(card, QColor(14, 14, 14, 205));
+    }
+
+    // The cover, rounded; a note on grey while it loads.
+    const QRectF coverBox(pad, pad, cover, cover);
+    {
+        QPainterPath clip;
+        clip.addRoundedRect(coverBox, radius * 0.6, radius * 0.6);
+        p.save();
+        p.setClipPath(clip);
+        if (!art.isNull()) {
+            p.drawImage(coverBox, art.scaled(cover, cover, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+        } else {
+            p.fillRect(coverBox, QColor(60, 60, 60));
+            p.setPen(QColor(200, 200, 200));
+            p.setFont(textFont(cover / 2, QFont::Normal));
+            p.drawText(coverBox, Qt::AlignCenter, QStringLiteral("♪"));
+        }
+        p.restore();
+    }
+
+    const int x = column ? pad : pad + cover + pad;
+    int y = column ? pad + cover + pad : (cardH - textH) / 2;
+    p.setFont(titleFont);
+    p.setPen(Qt::white);
+    p.drawText(QRect(x, y, textW, tm.height()), Qt::AlignVCenter | Qt::AlignLeft, shownTitle);
+    y += tm.height();
+    const QRectF markBox(x, y + (am.height() - mark) / 2.0, mark, mark);
+    if (spotify) {
+        spotifyMark(p, markBox);
+    } else {
+        p.setPen(QColor(200, 200, 200));
+        p.setFont(textFont(mark, QFont::Bold));
+        p.drawText(markBox, Qt::AlignCenter, QStringLiteral("♪"));
+    }
+    p.setFont(artistFont);
+    p.setPen(QColor(200, 200, 200));
+    p.drawText(QRect(x + mark + markGap, y, textW - mark - markGap, am.height()), Qt::AlignVCenter | Qt::AlignLeft, shownArtist);
+    y += am.height() + pad;
+    if (bar) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(255, 255, 255, 60));
+        p.drawRoundedRect(QRectF(x, y, textW, barH), barH / 2.0, barH / 2.0);
+        p.setBrush(spotify ? QColor(0x1D, 0xB9, 0x54) : QColor(255, 255, 255));
+        p.drawRoundedRect(QRectF(x, y, std::clamp(progress, 0.0, 1.0) * textW, barH), barH / 2.0, barH / 2.0);
+    }
+    p.end();
+
+    const bool top = corner == Corner::TopLeft || corner == Corner::TopRight;
+    const bool left = corner == Corner::TopLeft || corner == Corner::BottomLeft;
+    const cv::Point at(left ? margin : frame.width - cardW - margin,
+                       top ? margin + push : frame.height - cardH - margin - push);
+    return {toMat(image, flip), at};
+}
+
 void blend(cv::Mat &bgr, const Layer &layer) {
     blend(bgr, layer, 1.0f, {0, 0});
 }

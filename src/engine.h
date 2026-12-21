@@ -2,6 +2,7 @@
 
 #include "io.h"
 #include "ladder.h"
+#include "music.h"
 #include "settings.h"
 
 #include <QColor>
@@ -34,6 +35,9 @@ struct EngineState {
     // "live", "ended" (the window or monitor went away) or "failed".
     QString screen = QStringLiteral("off");
     QString screenDetail;
+    // The music tag shown when no status is chosen ("🎵 Song · Artist"),
+    // or empty: see setMusic.
+    QString music;
     // See ladder::name, plus "standby" and "away" (the away card is up).
     QString level = QStringLiteral("card");
     QStringList readers;                     // the apps watching, "Discord"
@@ -107,6 +111,11 @@ public:
     void setScreen(ScreenFrames *frames) { m_screen = frames; }
     void setScreenState(const QString &state, const QString &detail);
 
+    // What's playing: as a ready status tag (see music::line), shown only
+    // while no status or focus countdown is; and as the now-playing card,
+    // shown beside any status. Either may be empty.
+    void setMusic(const QString &tag, const music::NowPlaying &card = {});
+
     // Keeps the camera on with no reader, for the window's preview.
     void setHold(bool hold) { m_hold = hold; m_wake.notify_all(); }
 
@@ -157,6 +166,8 @@ private:
     mutable QMutex m_settingsLock;
     Settings m_settings;
     QColor m_accent{0xFF, 0xD6, 0x0A};
+    QString m_music;  // under m_settingsLock
+    music::NowPlaying m_card;
 
     mutable QMutex m_stateLock;
     EngineState m_state;

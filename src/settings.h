@@ -34,6 +34,20 @@ struct Settings {
     int statusSize = 100;
     // Shows the away card when nobody has been in the picture for a while.
     bool autoAway = true;
+    // What's playing in a music app (Spotify, or any MPRIS player that
+    // isn't a browser or a call app): "off"; "card", a now-playing card
+    // with the cover in `musicCorner`, beside any status; or as the status
+    // tag when none is chosen, "track" ("🎵 Song · Artist") or "generic"
+    // ("🎵 Listening to music").
+    QString music = QStringLiteral("off");
+    QString musicCorner = QStringLiteral("top-left");
+    // The card's layout, "row" (the words beside the cover) or "column"
+    // (under a bigger one), and size in percent: 50..200.
+    QString musicCard = QStringLiteral("row");
+    int musicSize = 100;
+    // Pauses the music while an app is watching the camera, and plays it
+    // again when the call ends.
+    bool musicPause = false;
     // When the focus countdown ends, in ms since the epoch; 0 for none.
     qint64 focusEndsAt = 0;
 
@@ -93,7 +107,8 @@ struct Settings {
     // "bubbleSize", "bubbleCorner", "pointer", "background": a slot 1..6,
     // next or previous; "brightness", "contrast", "saturation", "warmth",
     // "sharpness", "shadows", "flicker", "denoise", "autoLight",
-    // "edgeTightness", "steadiness", "dimBackground", "preset", and
+    // "edgeTightness", "steadiness", "dimBackground", "preset", "music",
+    // "musicCorner", "musicCard", "musicSize", "musicPause", and
     // "tuning" reset). Returns an error
     // sentence, or an empty string when it was applied. `nowMs` is the wall
     // clock, for "focus".

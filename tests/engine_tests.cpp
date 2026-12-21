@@ -17,6 +17,7 @@
 #include "enginehost.h"
 #include "ladder.h"
 #include "layout.h"
+#include "music.h"
 #include "screen.h"
 #include "segmenter.h"
 #include "overlay.h"
@@ -45,6 +46,16 @@ long writesOver(FakeSink *sink, int ms) {
 }
 
 }  // namespace
+
+// A player as the media bus describes one.
+music::Player makePlayer(const QString &service, const QString &status, const QString &title, const QStringList &artists) {
+    music::Player p;
+    p.service = service;
+    p.status = status;
+    p.title = title;
+    p.artists = artists;
+    return p;
+}
 
 class EngineTests : public QObject {
     Q_OBJECT
@@ -678,6 +689,212 @@ private slots:
         QVERIFY(!host.handle({{"cmd", "screen"}, {"action", "dance"}}, 0).value("ok").toBool());
         QCOMPARE(host.handle({{"cmd", "screen"}, {"action", "stop"}}, 0).value("state").toObject().value("screen").toString(),
                  QStringLiteral("off"));
+    }
+
+    // --- music --------------------------------------------------------------
+
+    void musicShowsAPlayingMusicAppSpotifyFirst() {
+        using music::Player;
+        const Player browser = makePlayer("org.mpris.MediaPlayer2.firefox.instance_1_42", "Playing", "A video", {"Someone"});
+        const Player mpv = makePlayer("org.mpris.MediaPlayer2.mpv", "Playing", "Local song", {});
+        const Player spotify = makePlayer("org.mpris.MediaPlayer2.spotify", "Playing", "Teardrop", {"Massive Attack"});
+        const Player paused = makePlayer("org.mpris.MediaPlayer2.spotify", "Paused", "Teardrop", {"Massive Attack"});
+        QVERIFY(!music::isMusicApp(browser.service));
+        QVERIFY(!music::isMusicApp("org.mpris.MediaPlayer2.vesktop"));
+        QVERIFY(music::isMusicApp(spotify.service));
+        QCOMPARE(music::pick({browser}), nullptr);
+        QCOMPARE(music::pick({paused}), nullptr);
+        QCOMPARE(music::pick({browser, mpv, spotify})->service, spotify.service);
+        QCOMPARE(music::pick({mpv, paused})->service, mpv.service);
+
+        // The Spotify web app plays in a browser: shown, and first.
+        QVERIFY(music::isSpotifyWindow("chrome-open.spotify.com__-Default", "AFRIKA • Shaw", "AFRIKA"));
+        QVERIFY(!music::isSpotifyWindow("chrome-open.spotify.com__-Default", "Spotify – Web Player", "AFRIKA"));
+        QVERIFY(!music::isSpotifyWindow("chromium", "AFRIKA • Shaw", "AFRIKA"));
+        Player web = browser;
+        web.spotifyWeb = true;
+        QCOMPARE(music::pick({mpv, web})->service, web.service);
+
+        QCOMPARE(music::line(&spotify, "track"), QStringLiteral("🎵 Teardrop · Massive Attack"));
+        QCOMPARE(music::line(&mpv, "track"), QStringLiteral("🎵 Local song"));
+        QCOMPARE(music::line(&spotify, "generic"), QStringLiteral("🎵 Listening to music"));
+        QCOMPARE(music::line(&spotify, "off"), QString());
+        QCOMPARE(music::line(nullptr, "track"), QString());
+        const Player longOne = makePlayer("org.mpris.MediaPlayer2.spotify", "Playing", QString(80, 'x'), {"Band"});
+        QCOMPARE(music::track(longOne).size(), 48);
+
+        Settings settings;
+        QCOMPARE(settings.music, QStringLiteral("off"));
+        QVERIFY(settings.set("music", "on").isEmpty());
+        QCOMPARE(settings.music, QStringLiteral("card"));
+        QCOMPARE(settings.musicCorner, QStringLiteral("top-left"));
+        QVERIFY(settings.set("musicCorner", "bottom_right").isEmpty());
+        QVERIFY(!settings.set("musicCorner", "middle").isEmpty());
+        QVERIFY(settings.set("music", "generic").isEmpty());
+        QVERIFY(!settings.set("music", "loud").isEmpty());
+        QVERIFY(settings.set("musicPause", "on").isEmpty());
+        const Settings back = Settings::fromJson(settings.toJson());
+        QCOMPARE(back.music, QStringLiteral("generic"));
+        QCOMPARE(back.musicCorner, QStringLiteral("bottom-right"));
+        QCOMPARE(back.musicCard, QStringLiteral("row"));
+        QVERIFY(settings.set("musicCard", "column").isEmpty());
+        QVERIFY(!settings.set("musicCard", "grid").isEmpty());
+        QVERIFY(settings.set("musicSize", "large").isEmpty());
+        QCOMPARE(settings.musicSize, 130);
+        QVERIFY(!settings.set("musicSize", "300").isEmpty());
+        const Settings again = Settings::fromJson(settings.toJson());
+        QCOMPARE(again.musicCard, QStringLiteral("column"));
+        QCOMPARE(again.musicSize, 130);
+        // Both layouts fit any frame, even at the largest size.
+        for (bool column : {false, true}) {
+            const overlay::Layer card = overlay::nowPlaying("Teardrop", "Massive Attack", QImage(), true, 0.5, overlay::Corner::TopLeft,
+                                                            cv::Size(640, 360), false, 2.0, 0, column);
+            QVERIFY(!card.empty());
+            QVERIFY(card.at.y + card.bgra.rows <= 360 && card.at.x + card.bgra.cols <= 640);
+            QVERIFY(column ? card.bgra.rows > card.bgra.cols : card.bgra.cols > card.bgra.rows);
+        }
+        QVERIFY(back.musicPause);
+    }
+
+    void theSongIsDrawnOnlyWithoutAStatus() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().camera, QStringLiteral("live"), 2000);
+        QTest::qWait(300);
+        auto corner = [&] {
+            const cv::Mat f = rig.sink->lastFrame();
+            return cv::Mat(f(cv::Rect(0, f.rows * 3 / 4, f.cols / 2, f.rows / 4))).clone();
+        };
+        const cv::Mat bare = corner();
+        rig.engine->setMusic(QStringLiteral("🎵 Teardrop · Massive Attack"));
+        QTest::qWait(600);  // the tag's fade
+        const cv::Mat withSong = corner();
+        QVERIFY(cv::norm(bare, withSong, cv::NORM_L1) / bare.total() > 2);
+        // A chosen status takes the place: a different tag.
+        Settings next = rig.engine->settings();
+        next.status = "deepwork";
+        rig.engine->setSettings(next);
+        QTest::qWait(600);
+        QVERIFY(cv::norm(withSong, corner(), cv::NORM_L1) / bare.total() > 1);
+    }
+
+    void theCardShowsBesideTheStatus() {
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        s.music = "card";
+        s.statusCorner = "top-left";
+        Rig rig = makeRig(s);
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().camera, QStringLiteral("live"), 2000);
+        QTest::qWait(300);
+        // The top-left quarter, cut in an upper and a lower half.
+        auto region = [&](bool lower) {
+            const cv::Mat f = rig.sink->lastFrame();
+            return cv::Mat(f(cv::Rect(0, lower ? f.rows / 8 : 0, f.cols / 3, f.rows / 8))).clone();
+        };
+        auto differs = [](const cv::Mat &a, const cv::Mat &b) { return cv::norm(a, b, cv::NORM_L1) / a.total() > 2; };
+        const cv::Mat upper = region(false), lower = region(true);
+
+        music::NowPlaying card;
+        card.title = "Teardrop";
+        card.artist = "Massive Attack";
+        card.spotify = true;
+        card.lengthMs = 300000;
+        card.positionMs = 60000;
+        card.readAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        rig.engine->setMusic({}, card);
+        QCOMPARE(rig.engine->state().music, QStringLiteral("🎵 Teardrop · Massive Attack"));
+        QTest::qWait(700);  // slid in
+        QVERIFY(differs(upper, region(false)));
+
+        // A status in the same corner: the card moves down under it, and
+        // stays on.
+        Settings next = rig.engine->settings();
+        next.status = "deepwork";
+        rig.engine->setSettings(next);
+        QTest::qWait(800);
+        QVERIFY(differs(lower, region(true)));
+
+        // The music stops: the card goes.
+        rig.engine->setMusic({}, {});
+        QTest::qWait(700);
+        QVERIFY(!differs(lower, region(true)));
+    }
+
+    void aCoverNotWrittenYetIsReadOnTheNextLook() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("cover");
+        const QString url = QUrl::fromLocalFile(file).toString();
+        MusicWatcher watcher;
+        music::Player p = makePlayer("org.mpris.MediaPlayer2.spotify", "Playing", "Teardrop", {"Massive Attack"});
+        p.artUrl = url;
+        // Announced before the browser wrote it.
+        QVERIFY(QFile(file).open(QIODevice::WriteOnly));
+        watcher.loadCover(p);
+        QVERIFY(watcher.art(url).isNull());
+        QVERIFY(cv::imwrite((file + ".png").toStdString(), cv::Mat(20, 20, CV_8UC3, cv::Scalar(0, 200, 0))));
+        QVERIFY(QFile::remove(file) && QFile::rename(file + ".png", file));
+        watcher.loadCover(p);
+        QCOMPARE(watcher.art(url).size(), QSize(20, 20));
+    }
+
+    void hostShowsTheSongAndPausesItForACall() {
+        QTemporaryDir dir;
+        EngineHost::Options options;
+        options.settingsPath = dir.filePath("settings.json");
+        options.socketPath = dir.filePath("control.sock");
+        options.crashFile = dir.filePath("starts");
+        Settings settings;
+        settings.autoAway = false;
+        Rig rig = makeRig(settings);
+        Engine *engine = rig.engine.get();
+        FakeSink *sink = rig.sink;
+        EngineHost host(options, std::move(rig.engine));
+        QString error;
+        QVERIFY2(host.start(&error), qPrintable(error));
+        QList<QPair<QString, QString>> sent;
+        connect(host.music(), &MusicWatcher::commanded, this, [&](const QString &a, const QString &s) { sent << qMakePair(a, s); });
+
+        const music::Player playing = makePlayer("org.mpris.MediaPlayer2.spotify", "Playing", "Teardrop", {"Massive Attack"});
+        music::Player paused = playing;
+        paused.status = "Paused";
+        host.music()->setPlayers({playing});
+        // Off by default: nothing shown, nothing paused.
+        QCOMPARE(engine->state().music, QString());
+        QVERIFY(host.handle({{"cmd", "set"}, {"key", "music"}, {"value", "track"}}, 0).value("ok").toBool());
+        QCOMPARE(engine->state().music, QStringLiteral("🎵 Teardrop · Massive Attack"));
+
+        // Halo's own window watching is no call.
+        QVERIFY(host.handle({{"cmd", "set"}, {"key", "musicPause"}, {"value", "on"}}, 0).value("ok").toBool());
+        sink->setReaders({"Halo"});
+        QTest::qWait(400);
+        QVERIFY(sent.isEmpty());
+
+        // A call: paused, and the tag goes with the music.
+        sink->setReaders({"Halo", "Discord"});
+        QTRY_COMPARE_WITH_TIMEOUT(sent.size(), 1, 3000);
+        QCOMPARE(sent.last(), qMakePair(QStringLiteral("pause"), playing.service));
+        host.music()->setPlayers({paused});
+        QCOMPARE(engine->state().music, QString());
+
+        // The call ends: played again.
+        sink->setReaders({});
+        QTRY_COMPARE_WITH_TIMEOUT(sent.size(), 2, 8000);
+        QCOMPARE(sent.last(), qMakePair(QStringLiteral("play"), playing.service));
+
+        // Paused by hand, not by Halo: a call leaves it alone.
+        host.music()->setPlayers({paused});
+        sink->setReaders({"Discord"});
+        QTest::qWait(400);
+        sink->setReaders({});
+        QTest::qWait(400);
+        QCOMPARE(sent.size(), 2);
     }
 
     // --- backgrounds ------------------------------------------------------

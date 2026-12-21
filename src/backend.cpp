@@ -121,6 +121,25 @@ void Backend::startEngine() {
     systemctl->start(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("start"), QStringLiteral("halo")});
 }
 
+void Backend::restartEngine() {
+    if (m_starting)
+        return;
+    m_starting = true;
+    emit changed();
+    auto *systemctl = new QProcess(this);
+    connect(systemctl, &QProcess::finished, this, [this, systemctl](int code) {
+        systemctl->deleteLater();
+        if (code != 0) {
+            m_starting = false;
+            emit problem(tr("The engine didn't restart. See journalctl --user -u halo"));
+            emit changed();
+        }
+        // On success the client loses the old socket and connects to the
+        // new one by itself, which clears `starting`.
+    });
+    systemctl->start(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("restart"), QStringLiteral("halo")});
+}
+
 void Backend::onMessage(const QJsonObject &message) {
     if (!message.value("ok").toBool()) {
         emit problem(message.value("error").toString());

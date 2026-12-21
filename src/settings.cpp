@@ -86,6 +86,11 @@ QJsonObject Settings::toJson() const {
         {"flipText", flipText},
         {"statusSize", statusSize},
         {"autoAway", autoAway},
+        {"music", music},
+        {"musicCorner", musicCorner},
+        {"musicCard", musicCard},
+        {"musicSize", musicSize},
+        {"musicPause", musicPause},
         {"focusEndsAt", double(focusEndsAt)},
         {"layout", layout},
         {"bubbleSize", bubbleSize},
@@ -171,6 +176,19 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.shadows = std::clamp(json.value("shadows").toInt(0), 0, 100);
     s.denoise = std::clamp(json.value("denoise").toInt(0), 0, 100);
     s.autoLight = json.value("autoLight").toBool(false);
+    {
+        const QString m = json.value("music").toString();
+        if (m == QLatin1String("card") || m == QLatin1String("track") || m == QLatin1String("generic"))
+            s.music = m;
+        bool ok = false;
+        const overlay::Corner c = overlay::cornerFromName(json.value("musicCorner").toString(), &ok);
+        if (ok)
+            s.musicCorner = overlay::cornerName(c);
+        if (json.value("musicCard").toString() == QLatin1String("column"))
+            s.musicCard = QStringLiteral("column");
+        s.musicSize = std::clamp(json.value("musicSize").toInt(100), 50, 200);
+    }
+    s.musicPause = json.value("musicPause").toBool(false);
     s.edgeTightness = std::clamp(json.value("edgeTightness").toInt(0), -50, 50);
     s.steadiness = std::clamp(json.value("steadiness").toInt(50), 0, 100);
     s.dimBackground = std::clamp(json.value("dimBackground").toInt(0), 0, 100);
@@ -339,6 +357,42 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
     }
     if (key == QLatin1String("autoAway"))
         return boolean(&autoAway);
+    if (key == QLatin1String("music")) {
+        const QString l = v.toLower();
+        if (l == QLatin1String("on"))
+            music = QStringLiteral("card");
+        else if (l == QLatin1String("off") || l == QLatin1String("card") || l == QLatin1String("track") || l == QLatin1String("generic"))
+            music = l;
+        else
+            return QStringLiteral("music takes off, card, track or generic");
+        return {};
+    }
+    if (key == QLatin1String("musicCard")) {
+        const QString l = v.toLower();
+        if (l != QLatin1String("row") && l != QLatin1String("column"))
+            return QStringLiteral("musicCard takes row or column");
+        musicCard = l;
+        return {};
+    }
+    if (key == QLatin1String("musicSize")) {
+        const QString l = v.toLower();
+        bool ok = true;
+        const int n = l == QLatin1String("small") ? 75 : l == QLatin1String("medium") ? 100 : l == QLatin1String("large") ? 130 : v.toInt(&ok);
+        if (!ok || n < 50 || n > 200)
+            return QStringLiteral("musicSize takes small, medium, large or 50 to 200");
+        musicSize = n;
+        return {};
+    }
+    if (key == QLatin1String("musicCorner")) {
+        bool ok = false;
+        const overlay::Corner c = overlay::cornerFromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("musicCorner takes top-left, top-right, bottom-left or bottom-right");
+        musicCorner = overlay::cornerName(c);
+        return {};
+    }
+    if (key == QLatin1String("musicPause"))
+        return boolean(&musicPause);
     if (key == QLatin1String("status")) {
         // A preset id, "off", or anything else as the user's own words.
         const QString l = v.toLower();

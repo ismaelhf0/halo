@@ -68,6 +68,7 @@ EngineHost::Options EngineHost::defaultOptions() {
     o.socketPath = control::socketPath();
     o.crashFile = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) + QStringLiteral("/halo/starts");
     o.backgroundsDir = backdrop::folder();
+    o.watchMusic = true;
     return o;
 }
 
@@ -93,7 +94,9 @@ EngineHost::EngineHost(const Options &options, std::unique_ptr<Engine> engine, Q
     connect(m_engine.get(), &Engine::stateChanged, this, [this] {
         if (!m_broadcast.isActive())
             m_broadcast.start();
+        syncMusic();  // a call starting or ending
     }, Qt::QueuedConnection);
+    connect(&m_music, &MusicWatcher::changed, this, &EngineHost::syncMusic);
 
     // A shared screen is never brought back by itself: after a restart
     // the call sees the camera until the screen is asked for again.
@@ -170,6 +173,7 @@ EngineHost::~EngineHost() {
 
 void EngineHost::apply(const Settings &settings) {
     m_engine->setSettings(settings);
+    syncMusic();
     if (!settings.save(m_options.settingsPath))
         qWarning() << "couldn't save the settings to" << m_options.settingsPath;
     m_server.broadcast(snapshot());
@@ -299,7 +303,42 @@ bool EngineHost::start(QString *error) {
         return false;
     m_engine->start();
     m_healthy.start();
+    if (m_options.watchMusic)
+        m_music.start();
     return true;
+}
+
+void EngineHost::syncMusic() {
+    const Settings settings = m_engine->settings();
+    const QList<music::Player> players = m_music.players();
+    const music::Player *playing = music::pick(players);
+    music::NowPlaying card;
+    if (playing && settings.music == QLatin1String("card")) {
+        card.title = playing->title;
+        card.artist = playing->artists.join(QStringLiteral(", "));
+        card.art = m_music.art(playing->artUrl);
+        card.spotify = music::isSpotify(*playing);
+        card.lengthMs = playing->lengthMs;
+        card.positionMs = playing->positionMs;
+        card.readAtMs = m_music.readAtMs();
+    }
+    m_engine->setMusic(settings.music == QLatin1String("card") ? QString() : music::line(playing, settings.music), card);
+
+    // A call is an app watching other than Halo's own window.
+    QStringList watching = m_engine->state().readers;
+    watching.removeAll(QStringLiteral("Halo"));
+    const bool inCall = !watching.isEmpty();
+    if (settings.musicPause && inCall && playing && m_pausedForCall.isEmpty()) {
+        m_pausedForCall = playing->service;
+        m_music.pause(m_pausedForCall);
+    } else if (!m_pausedForCall.isEmpty() && (!inCall || !settings.musicPause)) {
+        // Played again only if it's still paused: music started or stopped
+        // by hand during the call is left as it is.
+        for (const music::Player &p : players)
+            if (p.service == m_pausedForCall && p.status == QLatin1String("Paused"))
+                m_music.play(p.service);
+        m_pausedForCall.clear();
+    }
 }
 
 QJsonObject EngineHost::snapshot() const {

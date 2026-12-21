@@ -74,6 +74,11 @@ ApplicationWindow {
         backend.set("effect", name)
         notify(name === "off" ? qsTr("Effect off") : name === "blur" ? qsTr("Background blurred") : qsTr("Picture behind you"))
     }
+    function restart() {
+        backend.restartEngine()
+        win.notify(qsTr("Restarting Halo…"))
+    }
+
     function flip() {
         backend.set("flipText", "toggle")
         notify(!s.flipText ? qsTr("Text flipped for people who see you mirrored") : qsTr("Text reads normally"))
@@ -116,6 +121,7 @@ ApplicationWindow {
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
     Shortcut { sequence: "S"; enabled: !win.typing && !win.live; onActivated: backend.startEngine() }
+    Shortcut { sequence: "R"; enabled: !win.typing && !backend.starting; onActivated: win.restart() }
     Shortcut { sequence: "1"; enabled: !win.typing && win.live; onActivated: win.setEffect("off") }
     Shortcut { sequence: "2"; enabled: !win.typing && win.live; onActivated: win.setEffect("blur") }
     Shortcut { sequence: "3"; enabled: !win.typing && win.live && !!win.s.picture; onActivated: win.setEffect("picture") }
@@ -180,6 +186,12 @@ ApplicationWindow {
                             color: backend.watchers.length > 0 ? theme.foreground : win.muted
                             elide: Text.ElideRight
                             Layout.maximumWidth: 320
+                        }
+                        Chip {
+                            objectName: "restartEngine"
+                            text: backend.starting && win.live ? qsTr("Restarting…") : qsTr("Restart")
+                            enabled: !backend.starting
+                            onClicked: win.restart()
                         }
                     }
 
@@ -450,6 +462,123 @@ ApplicationWindow {
                                 enabled: win.focusLeft > 0
                                 onClicked: win.focusFor("stop")
                             }
+                        }
+
+                        // What's playing, as the status when none is chosen.
+                        SectionTitle { text: qsTr("music"); Layout.leftMargin: 20; Layout.rightMargin: 20 }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            Repeater {
+                                model: [
+                                    { id: "off", label: qsTr("Off") },
+                                    { id: "card", label: qsTr("Card") },
+                                    { id: "track", label: qsTr("As status") },
+                                    { id: "generic", label: qsTr("Just “music”") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "music_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.music || "off") === modelData.id
+                                    onClicked: backend.set("music", modelData.id)
+                                }
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            text: (win.s.music || "off") === "off"
+                                  ? qsTr("Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.")
+                                  : win.st.music ? qsTr("On camera: %1").arg(win.st.music)
+                                  : qsTr("Nothing playing")
+                            color: win.muted
+                            wrapMode: Text.Wrap
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            visible: win.s.music === "card"
+                            Label { text: qsTr("Layout"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                model: [
+                                    { id: "row", label: qsTr("Row") },
+                                    { id: "column", label: qsTr("Column") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "musicCard_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.musicCard || "row") === modelData.id
+                                    onClicked: backend.set("musicCard", modelData.id)
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            visible: win.s.music === "card"
+                            Label { text: qsTr("Size"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                model: [
+                                    { id: 75, label: "S" },
+                                    { id: 100, label: "M" },
+                                    { id: 130, label: "L" }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.musicSize || 100) === modelData.id
+                                    onClicked: backend.set("musicSize", modelData.id)
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            visible: win.s.music === "card"
+                            Label { text: qsTr("Corner"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                model: [
+                                    { id: "top-left", label: "↖" },
+                                    { id: "top-right", label: "↗" },
+                                    { id: "bottom-left", label: "↙" },
+                                    { id: "bottom-right", label: "↘" }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "musicCorner_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.musicCorner || "top-left") === modelData.id
+                                    onClicked: backend.set("musicCorner", modelData.id)
+                                }
+                            }
+                        }
+                        Switch {
+                            objectName: "musicPause"
+                            Layout.leftMargin: 14
+                            text: qsTr("Pause music during calls")
+                            checked: !!win.s.musicPause
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.set("musicPause", checked)
                         }
 
                         // The camera.
@@ -1048,6 +1177,7 @@ ApplicationWindow {
                     { keys: "D", action: qsTr("Share your screen with you in a bubble, or stop") },
                     { keys: "A", action: qsTr("Away card when you leave") },
                     { keys: "S", action: qsTr("Start the engine") },
+                    { keys: "R", action: qsTr("Restart the engine, to open everything afresh") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit the window (calls keep their camera)") }
                 ]

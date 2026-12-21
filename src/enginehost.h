@@ -2,6 +2,7 @@
 
 #include "control.h"
 #include "engine.h"
+#include "music.h"
 #include "portal.h"
 #include "screen.h"
 
@@ -27,6 +28,9 @@ public:
         // Where added backgrounds are copied; empty: adding is refused and
         // no starter set is made (the tests).
         QString backgroundsDir;
+        // Watches the desktop's media bus for music; off in the tests,
+        // which set the players themselves.
+        bool watchMusic = false;
     };
 
     explicit EngineHost(const Options &options, QObject *parent = nullptr);
@@ -38,6 +42,7 @@ public:
     // is taken by another engine.
     bool start(QString *error);
     Engine *engine() const { return m_engine.get(); }
+    MusicWatcher *music() { return &m_music; }
 
     QJsonObject handle(const QJsonObject &request, quintptr client);
     QJsonObject snapshot() const;
@@ -55,11 +60,16 @@ private:
     QJsonObject handleBackground(const QJsonObject &request);
     // Puts the starter set into the slots still empty, once it is drawn.
     void startersMade(const QStringList &paths);
+    // Shows what's playing as the status, and pauses it for calls, as the
+    // settings say.
+    void syncMusic();
 
     Options m_options;
     std::unique_ptr<Engine> m_engine;
     ScreenFrames m_screenFrames;
     ScreenPortal m_portal;
+    MusicWatcher m_music;
+    QString m_pausedForCall;  // the player Halo paused, to play it again after
     std::unique_ptr<ScreenFeed> m_screenFeed;
     bool m_screenPointer = true;  // what the running share was started with
     QTimer m_screenWatch;

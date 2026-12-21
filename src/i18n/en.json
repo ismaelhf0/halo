@@ -159,5 +159,22 @@
   "Dim behind": "Dim behind",
   "Left lets more of your outline in, right trims the room off it": "Left lets more of your outline in, right trims the room off it",
   "Left follows fast moves, right keeps the edge calm": "Left follows fast moves, right keeps the edge calm",
-  "Darkens the background so you stand out": "Darkens the background so you stand out"
+  "Darkens the background so you stand out": "Darkens the background so you stand out",
+  "Restart": "Restart",
+  "Restarting…": "Restarting…",
+  "Restarting Halo…": "Restarting Halo…",
+  "Restart the engine, to open everything afresh": "Restart the engine, to open everything afresh",
+  "The engine didn't restart. See journalctl --user -u halo": "The engine didn't restart. See journalctl --user -u halo",
+  "music": "music",
+  "Just “music”": "Just “music”",
+  "On camera: %1": "On camera: %1",
+  "Nothing playing": "Nothing playing",
+  "Pause music during calls": "Pause music during calls",
+  "Listening to music": "Listening to music",
+  "Card": "Card",
+  "As status": "As status",
+  "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.": "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.",
+  "Layout": "Layout",
+  "Row": "Row",
+  "Column": "Column"
 }

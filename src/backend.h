@@ -55,6 +55,10 @@ public:
     Q_INVOKABLE QString thumbUrl(const QString &path) const;
     // Starts the engine's service, when it isn't running.
     Q_INVOKABLE void startEngine();
+    // Restarts the engine's service (or starts it), so the camera, the
+    // model, the backgrounds and the shared screen all open afresh. Apps
+    // watching lose the picture for a moment.
+    Q_INVOKABLE void restartEngine();
     // For the preview; safe from the render thread.
     Q_INVOKABLE QImage takeFrame() { return m_feed.takeFrame(); }
 

@@ -159,5 +159,22 @@
   "Dim behind": "Dæmp bag",
   "Left lets more of your outline in, right trims the room off it": "Til venstre kommer mere af din kontur med, til højre skæres rummet fra",
   "Left follows fast moves, right keeps the edge calm": "Til venstre følger den hurtige bevægelser, til højre holdes kanten rolig",
-  "Darkens the background so you stand out": "Gør baggrunden mørkere, så du træder frem"
+  "Darkens the background so you stand out": "Gør baggrunden mørkere, så du træder frem",
+  "Restart": "Genstart",
+  "Restarting…": "Genstarter…",
+  "Restarting Halo…": "Genstarter Halo…",
+  "Restart the engine, to open everything afresh": "Genstart motoren, så alt åbnes på ny",
+  "The engine didn't restart. See journalctl --user -u halo": "Motoren genstartede ikke. Se journalctl --user -u halo",
+  "music": "musik",
+  "Just “music”": "Bare “musik”",
+  "On camera: %1": "På kameraet: %1",
+  "Nothing playing": "Intet spiller",
+  "Pause music during calls": "Sæt musik på pause under opkald",
+  "Listening to music": "Lytter til musik",
+  "Card": "Kort",
+  "As status": "Som status",
+  "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.": "Viser hvad Spotify eller en anden musikapp spiller: et kort med coveret, eller som din status når du ikke har nogen.",
+  "Layout": "Layout",
+  "Row": "Række",
+  "Column": "Kolonne"
 }

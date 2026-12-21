@@ -29,6 +29,7 @@ QJsonObject EngineState::toJson() const {
         {"pipewire", pipewire},
         {"screen", screen},
         {"screenDetail", screenDetail},
+        {"music", music},
         {"level", level},
         {"readers", QJsonArray::fromStringList(readers)},
         {"fps", fps},
@@ -49,6 +50,7 @@ EngineState EngineState::fromJson(const QJsonObject &json) {
     s.pipewire = json.value("pipewire").toString();
     s.screen = json.value("screen").toString(s.screen);
     s.screenDetail = json.value("screenDetail").toString();
+    s.music = json.value("music").toString();
     s.level = json.value("level").toString(s.level);
     for (const QJsonValue &v : json.value("readers").toArray())
         s.readers << v.toString();
@@ -140,6 +142,18 @@ template <typename F> void Engine::updateState(F change) {
 
 void Engine::setScreenState(const QString &screen, const QString &detail) {
     updateState([&](EngineState &s) { s.screen = screen; s.screenDetail = detail; });
+}
+
+void Engine::setMusic(const QString &tag, const music::NowPlaying &card) {
+    {
+        QMutexLocker lock(&m_settingsLock);
+        m_music = tag;
+        m_card = card;
+    }
+    const QString shown = !tag.isEmpty() || card.title.isEmpty()
+                              ? tag
+                              : QStringLiteral("🎵 ") + (card.artist.isEmpty() ? card.title : card.title + QStringLiteral(" · ") + card.artist);
+    updateState([&](EngineState &s) { s.music = shown; });
 }
 
 cv::Mat Engine::snapshot(int timeoutMs) {
@@ -441,6 +455,11 @@ void Engine::outputLoop() {
     // The status tag and the away card, drawn again only when their text
     // (or look) changes.
     overlay::Layer tagLayer, awayLayer;
+    // The now-playing card, and the one it's fading from.
+    overlay::Layer cardLayer, cardBefore;
+    QString cardIdentity, musicCardKey;
+    bool cardIdentityNull = true;
+    Clock::time_point cardAt{};
     QString tagKey, awayKey, composedOverlayKey;
     Clock::time_point personSeenAt = Clock::now(), awaySince{};
     bool away = false;
@@ -449,7 +468,7 @@ void Engine::outputLoop() {
     // clock, from wherever it was when its target changed, so a change in
     // the middle of another never jumps.
     using Ms = std::chrono::duration<float, std::milli>;
-    constexpr float kMoveMs = 450, kTagMs = 300, kAwayMs = 500;
+    constexpr float kMoveMs = 450, kTagMs = 300, kAwayMs = 500, kCardMs = 400;
     auto progress = [](Clock::time_point since, Clock::time_point now, float ms) {
         return since == Clock::time_point{} ? 1.0f : std::min(1.0f, Ms(now - since).count() / ms);
     };
@@ -634,10 +653,19 @@ void Engine::outputLoop() {
         away = nowAway;
 
         QColor accent;
+        QString music;
+        music::NowPlaying nowPlaying;
         {
             QMutexLocker lock(&m_settingsLock);
             accent = m_accent;
+            music = m_music;
+            nowPlaying = m_card;
         }
+        // The tag: the chosen status, or what's playing when there's none.
+        const QString statusText = [&] {
+            const QString chosen = status::line(settings, wallNow);
+            return chosen.isEmpty() ? music : chosen;
+        }();
         // The away card fades in and out.
         auto awayNow = [&] { return awayFrom + (awayTo - awayFrom) * layout::ease(progress(awayAt, now, kAwayMs)); };
         if ((away ? 1.0f : 0.0f) != awayTo) {
@@ -660,13 +688,15 @@ void Engine::outputLoop() {
             overlayKey = QStringLiteral("away|") + awayKey;
         }
         {
-            const QString text = status::line(settings, wallNow);
+            const QString &text = statusText;
             const QString key = text + '|' + settings.statusStyle + '|' + settings.statusCorner + '|' + (settings.flipText ? "f" : "") + accent.name() + QString::number(settings.statusSize);
             // A new status, look or place fades the tag across; the
             // countdown's digits just change.
             const QString identity = settings.status + '|' + settings.statusText + '|' + settings.statusStyle + '|' + settings.statusCorner + '|'
                                      + (settings.flipText ? "f" : "") + QString::number(settings.statusSize)
-                                     + (settings.focusEndsAt > wallNow ? "|focus" : "") + (text.isEmpty() ? "|none" : "");
+                                     + (settings.focusEndsAt > wallNow ? "|focus" : "") + (text.isEmpty() ? "|none" : "")
+                                     // A new song fades across too.
+                                     + (status::line(settings, wallNow).isEmpty() ? QStringLiteral("|music|") + text : QString());
             if (identity != tagIdentity) {
                 if (!tagIdentity.isNull()) {
                     tagBefore = tagLayer;
@@ -685,6 +715,50 @@ void Engine::outputLoop() {
         const bool tagMoving = progress(tagAt, now, kTagMs) < 1.0f;
         if (!tagMoving)
             tagBefore = {};
+
+        // The now-playing card, in its corner; below (or above) the status
+        // when they share one.
+        overlay::Corner cardCorner = overlay::cornerFromName(settings.musicCorner);
+        {
+            const bool show = settings.music == QLatin1String("card") && !nowPlaying.title.isEmpty() && !away;
+            qint64 positionMs = -1;
+            double played = -1;
+            if (show && nowPlaying.lengthMs > 0 && nowPlaying.positionMs >= 0) {
+                const qint64 steadyMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                positionMs = std::min(nowPlaying.lengthMs, nowPlaying.positionMs + std::max<qint64>(0, steadyMs - nowPlaying.readAtMs));
+                played = double(positionMs) / double(nowPlaying.lengthMs);
+            }
+            const int push = cardCorner == overlay::cornerFromName(settings.statusCorner) && !tagLayer.empty()
+                                 ? tagLayer.bgra.rows + std::max(6, m_size.height / 90)
+                                 : 0;
+            const bool column = settings.musicCard == QLatin1String("column");
+            const QString identity = show ? nowPlaying.title + '|' + nowPlaying.artist + '|' + settings.musicCorner + '|' + QString::number(push)
+                                                + (column ? "|column" : "") + '|' + QString::number(settings.musicSize)
+                                          : QString();
+            if (identity != cardIdentity) {
+                if (!cardIdentityNull) {
+                    cardBefore = cardLayer;
+                    cardAt = now;
+                }
+                cardIdentityNull = false;
+                cardIdentity = identity;
+            }
+            // Drawn again each second, for the bar.
+            const QString key = show ? identity + '|' + QString::number(nowPlaying.art.cacheKey()) + (nowPlaying.spotify ? "|s" : "") + '|'
+                                           + QString::number(positionMs / 1000) + (settings.flipText ? "|f" : "")
+                                     : QString();
+            if (key != musicCardKey) {
+                musicCardKey = key;
+                cardLayer = show ? overlay::nowPlaying(nowPlaying.title, nowPlaying.artist, nowPlaying.art, nowPlaying.spotify, played, cardCorner,
+                                                       m_size, settings.flipText, settings.musicSize / 100.0, push, column)
+                                 : overlay::Layer{};
+            }
+            if (!away)
+                overlayKey += QStringLiteral("|card|") + musicCardKey;
+        }
+        const bool cardMoving = progress(cardAt, now, kCardMs) < 1.0f;
+        if (!cardMoving)
+            cardBefore = {};
 
         if (level == ladder::Level::Card) {
             QString title, detail;
@@ -718,7 +792,7 @@ void Engine::outputLoop() {
         // The bubble never sits under the status: in the same corner, it
         // moves to the other side.
         overlay::Corner corner = overlay::cornerFromName(settings.bubbleCorner);
-        if (corner == overlay::cornerFromName(settings.statusCorner) && !status::line(settings, wallNow).isEmpty())
+        if (corner == overlay::cornerFromName(settings.statusCorner) && !statusText.isEmpty())
             corner = corner == overlay::Corner::TopLeft      ? overlay::Corner::TopRight
                      : corner == overlay::Corner::TopRight   ? overlay::Corner::TopLeft
                      : corner == overlay::Corner::BottomLeft ? overlay::Corner::BottomRight
@@ -740,7 +814,7 @@ void Engine::outputLoop() {
         else if (!moving)
             lastScreen.release();
         const bool useLayout = moving || shownKind != layout::Kind::Camera;
-        const bool animating = moving || tagMoving || awayMoving;
+        const bool animating = moving || tagMoving || awayMoving || cardMoving;
 
         // Compose only when something changed; otherwise the last frame goes
         // out again without being converted. A camera slower than the clock
@@ -814,6 +888,13 @@ void Engine::outputLoop() {
                     const bool appearing = tagBefore.empty(), going = tagLayer.empty();
                     overlay::blend(out, tagBefore, 1.0f - t, {0, going ? int(std::lround(t * slide)) : 0});
                     overlay::blend(out, tagLayer, t, {0, appearing ? int(std::lround((1.0f - t) * slide)) : 0});
+                    // The card slides in from its side, and out to it.
+                    const float c = layout::ease(progress(cardAt, now, kCardMs));
+                    const bool fromLeft = cardCorner == overlay::Corner::TopLeft || cardCorner == overlay::Corner::BottomLeft;
+                    const int across = (fromLeft ? -1 : 1) * std::max(8, m_size.width / 40);
+                    const bool cardIn = cardBefore.empty(), cardOut = cardLayer.empty();
+                    overlay::blend(out, cardBefore, 1.0f - c, {cardOut ? int(std::lround(c * across)) : 0, 0});
+                    overlay::blend(out, cardLayer, c, {cardIn ? int(std::lround((1.0f - c) * across)) : 0, 0});
                 }
                 if (awayMix >= 0.996f)
                     std::swap(out, awayFrame);

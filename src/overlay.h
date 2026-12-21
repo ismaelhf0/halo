@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <QImage>
 #include <QString>
 
 #include <opencv2/core.hpp>
@@ -32,6 +33,15 @@ Layer tag(const QString &text, Style style, Corner corner, cv::Size frame, const
 
 // The away card's text, centred: a big title and a smaller line under it.
 Layer away(const QString &title, const QString &detail, cv::Size frame, bool flip, double scale = 1.0);
+
+// The now-playing card: the cover, the song and the artist, Spotify's mark
+// (or a note for any other player) and how far into the song it is
+// (`progress` 0..1, or below 0 to leave the bar out). In `corner`, moved
+// `push` pixels towards the middle when a status tag sits in that corner.
+// A row puts the words beside the cover; a column, under a bigger one.
+// `scale` 1 is the default size; the card is kept within the frame.
+Layer nowPlaying(const QString &title, const QString &artist, const QImage &art, bool spotify, double progress, Corner corner,
+                 cv::Size frame, bool flip, double scale = 1.0, int push = 0, bool column = false);
 
 // Draws `layer` over `bgr`, in place. A layer that falls partly outside the
 // frame is clipped.

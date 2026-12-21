@@ -457,6 +457,11 @@ private slots:
         QVERIFY(QTest::qWaitForWindowActive(window));
         QQuickItem *root = window->contentItem();
         QVERIFY(!item(root, "engineBanner")->isVisible());
+        // Restart is offered (not clicked: it would restart this machine's
+        // real service).
+        QQuickItem *restart = item(root, "restartEngine");
+        QVERIFY(restart && restart->isVisible() && restart->isEnabled());
+        QCOMPARE(restart->property("text").toString(), QStringLiteral("Restart"));
 
         // F flips the text, and the window shows it flipped.
         QTest::keyClick(window, Qt::Key_F);
