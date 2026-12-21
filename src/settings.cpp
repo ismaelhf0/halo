@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -77,6 +78,15 @@ QJsonObject Settings::toJson() const {
         {"blur", blur},
         {"picture", picture},
         {"backgrounds", QJsonArray::fromStringList(backgrounds)},
+        {"todos", [this] {
+             QJsonArray list;
+             for (const Todo &t : todos)
+                 list.append(QJsonObject{{"text", t.text}, {"done", t.done}});
+             return list;
+         }()},
+        {"todoShow", todoShow},
+        {"todoCorner", todoCorner},
+        {"focusTask", focusTask},
         {"background", background},
         {"mirror", mirror},
         {"status", status},
@@ -110,6 +120,8 @@ QJsonObject Settings::toJson() const {
         {"edgeTightness", edgeTightness},
         {"steadiness", steadiness},
         {"dimBackground", dimBackground},
+        {"centerStage", centerStage},
+        {"studioLight", studioLight},
         // Worked out from the rest; not read back.
         {"preset", preset()},
         {"width", width},
@@ -160,6 +172,19 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.statusSize = std::clamp(json.value("statusSize").toInt(s.statusSize), 50, 300);
     s.autoAway = json.value("autoAway").toBool(s.autoAway);
     s.focusEndsAt = std::max<qint64>(0, qint64(json.value("focusEndsAt").toDouble(0)));
+    for (const QJsonValue &v : json.value("todos").toArray()) {
+        const QString text = v.toObject().value("text").toString().simplified().left(kTodoLength);
+        if (!text.isEmpty() && s.todos.size() < kMaxTodos)
+            s.todos << Todo{text, v.toObject().value("done").toBool(false)};
+    }
+    s.todoShow = json.value("todoShow").toBool(true);
+    {
+        bool ok = false;
+        const overlay::Corner c = overlay::cornerFromName(json.value("todoCorner").toString(), &ok);
+        if (ok)
+            s.todoCorner = overlay::cornerName(c);
+    }
+    s.focusTask = json.value("focusTask").toString().left(kTodoLength);
     layout::fromName(json.value("layout").toString(), &ok);
     if (ok)
         s.layout = layout::name(layout::fromName(json.value("layout").toString()));
@@ -195,6 +220,8 @@ Settings Settings::fromJson(const QJsonObject &json) {
     s.edgeTightness = std::clamp(json.value("edgeTightness").toInt(0), -50, 50);
     s.steadiness = std::clamp(json.value("steadiness").toInt(50), 0, 100);
     s.dimBackground = std::clamp(json.value("dimBackground").toInt(0), 0, 100);
+    s.centerStage = json.value("centerStage").toBool(false);
+    s.studioLight = std::clamp(json.value("studioLight").toInt(0), 0, 100);
     const QString flicker = json.value("flicker").toString();
     if (flicker == QLatin1String("50") || flicker == QLatin1String("60"))
         s.flicker = flicker;
@@ -209,6 +236,24 @@ Settings Settings::fromJson(const QJsonObject &json) {
     if (!label.isEmpty() && label != QLatin1String("FaceTime HD Camera") && label != QLatin1String("Halo Camera"))
         s.label = label.left(31);  // V4L2's card name holds 31 bytes
     return s;
+}
+
+int Settings::currentTodo(qint64 nowMs) const {
+    if (focusEndsAt <= nowMs || focusTask.isEmpty())
+        return -1;
+    for (int i = 0; i < todos.size(); ++i)
+        if (!todos[i].done && todos[i].text == focusTask)
+            return i;
+    return -1;
+}
+
+bool Settings::finishTodo(const QString &text) {
+    for (Todo &t : todos)
+        if (!t.done && t.text == text) {
+            t.done = true;
+            return true;
+        }
+    return false;
 }
 
 QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
@@ -289,7 +334,8 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
                           Tune{"saturation", &saturation, -100, 100, 0}, Tune{"warmth", &warmth, -100, 100, 0},
                           Tune{"sharpness", &sharpness, 0, 100, 0}, Tune{"shadows", &shadows, 0, 100, 0},
                           Tune{"denoise", &denoise, 0, 100, 0}, Tune{"edgeTightness", &edgeTightness, -50, 50, 0},
-                          Tune{"steadiness", &steadiness, 0, 100, 50}, Tune{"dimBackground", &dimBackground, 0, 100, 0}}) {
+                          Tune{"steadiness", &steadiness, 0, 100, 50}, Tune{"dimBackground", &dimBackground, 0, 100, 0},
+                          Tune{"studioLight", &studioLight, 0, 100, 0}}) {
         if (key != QLatin1String(t.key))
             continue;
         bool ok = false;
@@ -312,6 +358,8 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
     }
     if (key == QLatin1String("autoLight"))
         return boolean(&autoLight);
+    if (key == QLatin1String("centerStage"))
+        return boolean(&centerStage);
     if (key == QLatin1String("preset")) {
         for (const Preset &p : kPresets) {
             if (v.toLower() != QLatin1String(p.name))
@@ -327,6 +375,19 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
             return {};
         }
         return QStringLiteral("preset takes %1").arg(presetNames().join(", "));
+    }
+    if (key == QLatin1String("output")) {
+        // The /dev/video device to write as well, or off for the PipeWire
+        // camera alone. Used from the engine's next start.
+        static const QRegularExpression device(QStringLiteral("^/dev/video[0-9]{1,3}$"));
+        if (v.toLower() == QLatin1String("off")) {
+            output.clear();
+            return {};
+        }
+        if (!device.match(v).hasMatch())
+            return QStringLiteral("output takes a /dev/video device or off");
+        output = v;
+        return {};
     }
     if (key == QLatin1String("flicker")) {
         const QString l = QString(v.toLower()).remove(QStringLiteral("hz")).trimmed();
@@ -475,6 +536,62 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
         if (!ok || minutes < 1 || minutes > 600)
             return QStringLiteral("focus takes minutes, 1 to 600, or stop");
         focusEndsAt = (nowMs ? nowMs : QDateTime::currentMSecsSinceEpoch()) + qint64(minutes) * 60'000;
+        // The session is for the first task still open.
+        focusTask.clear();
+        for (const Todo &t : std::as_const(todos))
+            if (!t.done) {
+                focusTask = t.text;
+                break;
+            }
+        return {};
+    }
+    if (key == QLatin1String("todo"))
+        return boolean(&todoShow);
+    if (key == QLatin1String("todoCorner")) {
+        bool ok = false;
+        const overlay::Corner c = overlay::cornerFromName(v, &ok);
+        if (!ok)
+            return QStringLiteral("todoCorner takes top-left, top-right, bottom-left or bottom-right");
+        todoCorner = overlay::cornerName(c);
+        return {};
+    }
+    if (key == QLatin1String("todoAdd")) {
+        const QString text = value.simplified().left(kTodoLength);
+        if (text.isEmpty())
+            return QStringLiteral("a task needs some words");
+        if (todos.size() >= kMaxTodos)
+            return QStringLiteral("the list holds %1 tasks; finish or remove one first").arg(kMaxTodos);
+        todos << Todo{text, false};
+        return {};
+    }
+    if (key == QLatin1String("todoClear")) {
+        const QString l = v.toLower();
+        if (l == QLatin1String("all"))
+            todos.clear();
+        else if (l == QLatin1String("done") || l.isEmpty())
+            todos.removeIf([](const Todo &t) { return t.done; });
+        else
+            return QStringLiteral("todoClear takes done or all");
+        return {};
+    }
+    if (key == QLatin1String("todoDone") || key == QLatin1String("todoUndo") || key == QLatin1String("todoToggle")
+        || key == QLatin1String("todoRemove") || key == QLatin1String("todoTop")) {
+        bool ok = false;
+        const int n = v.toInt(&ok);
+        if (!ok || n < 1 || n > todos.size())
+            return todos.isEmpty() ? QStringLiteral("the list is empty")
+                                   : QStringLiteral("pick a task from 1 to %1").arg(todos.size());
+        Todo &t = todos[n - 1];
+        if (key == QLatin1String("todoDone"))
+            t.done = true;
+        else if (key == QLatin1String("todoUndo"))
+            t.done = false;
+        else if (key == QLatin1String("todoToggle"))
+            t.done = !t.done;
+        else if (key == QLatin1String("todoRemove"))
+            todos.removeAt(n - 1);
+        else
+            todos.move(n - 1, 0);
         return {};
     }
     return QStringLiteral("unknown setting %1").arg(key);

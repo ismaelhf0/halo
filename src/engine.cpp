@@ -3,11 +3,13 @@
 #include "backdrop.h"
 #include "card.h"
 #include "effects.h"
+#include "framing.h"
 #include "layout.h"
 #include "overlay.h"
 #include "screen.h"
 #include "status.h"
 
+#include <pthread.h>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
@@ -84,9 +86,10 @@ Engine::~Engine() {
 void Engine::start() {
     if (m_running.exchange(true))
         return;
-    m_capture = std::thread([this] { captureLoop(); });
-    m_mask = std::thread([this] { maskLoop(); });
-    m_output = std::thread([this] { outputLoop(); });
+    // Named, so top and /proc tell which one costs what.
+    m_capture = std::thread([this] { pthread_setname_np(pthread_self(), "halo-capture"); captureLoop(); });
+    m_mask = std::thread([this] { pthread_setname_np(pthread_self(), "halo-mask"); maskLoop(); });
+    m_output = std::thread([this] { pthread_setname_np(pthread_self(), "halo-output"); outputLoop(); });
 }
 
 void Engine::stop() {
@@ -317,6 +320,8 @@ void Engine::maskLoop() {
     Masker *masker = m_parts.masker.get();
     long seen = -1;
     cv::Mat frame, smoothed, change, weight, gray, lastGray;
+    cv::Mat stillNow, stillRef, stillDiff;
+    int reused = 0;
     Clock::time_point lastRun{};
     int failures = 0;
     double averageMs = 0;
@@ -346,6 +351,34 @@ void Engine::maskLoop() {
         }
 
         const auto started = Clock::now();
+
+        // Sitting still, the last mask still fits: this frame takes it, and
+        // the model rests. Compared with the frame the model last saw, so a
+        // slow lean adds up and is caught; and never more than a few frames
+        // in a row, so the edge keeps up with what the stillness test misses.
+        {
+            cv::Mat tiny;
+            cv::resize(frame, tiny, cv::Size(64, 36), 0, 0, cv::INTER_AREA);
+            cv::cvtColor(tiny, stillNow, cv::COLOR_BGR2GRAY);
+        }
+        if (!smoothed.empty() && stillRef.size() == stillNow.size() && reused < m_timing.stillReuse
+            && std::chrono::duration<double>(started - lastRun).count() < 0.5) {
+            cv::absdiff(stillNow, stillRef, stillDiff);
+            // Grain moves a level or two; a hand, a nod or a lean moves
+            // dozens of these pixels by more than 8.
+            if (cv::countNonZero(stillDiff > 8) <= int(stillDiff.total() / 200)) {
+                ++reused;
+                lastRun = started;
+                std::lock_guard lock(m_lock);
+                std::swap(m_maskFrame, frame);
+                m_maskFrameSeq = seen;
+                m_maskAt = Clock::now();
+                continue;
+            }
+        }
+        reused = 0;
+        std::swap(stillRef, stillNow);
+
         cv::Mat probability;
         QString error;
         try {
@@ -414,6 +447,7 @@ void Engine::maskLoop() {
         {
             std::lock_guard lock(m_lock);
             smoothed.copyTo(m_maskProb);
+            ++m_maskGen;
             m_maskAt = Clock::now();
             // `frame` is this loop's own copy; swapped in, it is never
             // touched again here (the next copy goes to the old buffer).
@@ -440,8 +474,18 @@ void Engine::outputLoop() {
     bool backdropTried = false;
     cv::Mat picture;
     long pictureSeq = -1, composedPictureSeq = -1;
+    // The picture's light for the edge, kept while the picture stays.
+    cv::Mat soft, softFor;
+    long softSeq = -2;
 
     cv::Mat frame, probability, mask, background, out, cardFrame;
+    long maskGen = -1, shapedGen = -2, framedGen = -2;
+    framing::Follower framer;
+    cv::Rect2f framingTarget;
+    Clock::time_point framedAt = Clock::now();
+    effects::StudioLight studio;
+    bool shapedSolid = false;
+    int shapedTightness = 0;
     // The shared screen's newest frame, and the camera composed for it.
     cv::Mat screenFrame, cameraOut;
     long screenSeq = -1, composedScreenSeq = -1;
@@ -457,6 +501,11 @@ void Engine::outputLoop() {
     overlay::Layer tagLayer, awayLayer;
     // The now-playing card, and the one it's fading from.
     overlay::Layer cardLayer, cardBefore;
+    // The to-do card: faded in and out, redrawn at once for a tick.
+    overlay::Layer todoLayer, todoBefore;
+    QString todoIdentity, todoKey;
+    bool todoIdentityNull = true;
+    Clock::time_point todoAt{};
     QString cardIdentity, musicCardKey;
     bool cardIdentityNull = true;
     Clock::time_point cardAt{};
@@ -558,10 +607,13 @@ void Engine::outputLoop() {
         }
         // The screen behind you needs to know where you are, effect or not.
         const bool stageOn = screenLive && kind == layout::Kind::Stage;
-        const bool effectOn = settings.effect != Settings::Off || stageOn;
+        // Blur and a picture hide the room; Studio Light alone keeps it,
+        // lit differently, so it needs the mask but never hides anything.
+        const bool hidesRoom = settings.effect != Settings::Off || stageOn;
+        const bool effectOn = hidesRoom || settings.studioLight > 0;
         // With the effect off the model still runs, slowly, to notice you
         // leaving, when the away card is on.
-        const bool maskOn = cameraNeeded && maskUsable && !maskBroken && (effectOn || settings.autoAway);
+        const bool maskOn = cameraNeeded && maskUsable && !maskBroken && (effectOn || settings.autoAway || settings.centerStage);
         m_maskHz = effectOn ? m_timing.maskHz : m_timing.presenceHz;
         // A loop plays only while it's behind you in a picture someone sees.
         const bool pictureOn = settings.effect == Settings::Picture;
@@ -622,7 +674,9 @@ void Engine::outputLoop() {
             }
             frameAt = m_frameAt;
             if (m_maskAt != maskAt && !m_maskProb.empty()) {
-                m_maskProb.copyTo(probability);
+                if (m_maskGen != maskGen)
+                    m_maskProb.copyTo(probability);
+                maskGen = m_maskGen;
                 maskAt = m_maskAt;
                 // Somebody is in the picture when a few percent of it is
                 // confidently a person.
@@ -638,6 +692,7 @@ void Engine::outputLoop() {
         in.haveFrame = frameAt != Clock::time_point{} && !frame.empty();
         in.frameAgeMs = in.haveFrame ? std::chrono::duration_cast<std::chrono::milliseconds>(now - frameAt).count() : 0;
         in.effectOn = effectOn;
+        in.hidesRoom = hidesRoom;
         in.maskAvailable = maskUsable && !maskBroken;
         in.maskAgeMs = maskAt == Clock::time_point{} ? -1 : std::chrono::duration_cast<std::chrono::milliseconds>(now - maskAt).count();
         const ladder::Level level = ladder::decide(in);
@@ -764,6 +819,50 @@ void Engine::outputLoop() {
         if (!cardMoving)
             cardBefore = {};
 
+        // The to-do list, in its corner, under the status and the music card
+        // when they share it.
+        const overlay::Corner todoCorner = overlay::cornerFromName(settings.todoCorner);
+        {
+            const bool show = settings.todoShow && !settings.todos.isEmpty() && !away;
+            const int spacing = std::max(6, m_size.height / 90);
+            int push = 0;
+            if (todoCorner == overlay::cornerFromName(settings.statusCorner) && !tagLayer.empty())
+                push += tagLayer.bgra.rows + spacing;
+            if (todoCorner == cardCorner && !cardLayer.empty())
+                push += cardLayer.bgra.rows + spacing;
+            const QString identity = show ? settings.todoCorner + '|' + QString::number(push) : QString();
+            if (identity != todoIdentity) {
+                if (!todoIdentityNull) {
+                    todoBefore = todoLayer;
+                    todoAt = now;
+                }
+                todoIdentityNull = false;
+                todoIdentity = identity;
+            }
+            QList<overlay::TodoRow> rows;
+            QString key;
+            if (show) {
+                const int current = settings.currentTodo(wallNow);
+                for (int i = 0; i < settings.todos.size(); ++i) {
+                    rows.append({settings.todos[i].text, settings.todos[i].done, i == current});
+                    key += settings.todos[i].text + (settings.todos[i].done ? "|x|" : i == current ? "|>|" : "|o|");
+                }
+                key += identity + accent.name() + (settings.flipText ? "|f" : "") + QString::number(settings.statusSize)
+                       + QCoreApplication::translate("Engine", "To do");
+            }
+            if (key != todoKey) {
+                todoKey = key;
+                todoLayer = show ? overlay::todoList(QCoreApplication::translate("Engine", "To do"), rows, todoCorner, m_size, accent,
+                                                     settings.flipText, settings.statusSize / 100.0, push)
+                                 : overlay::Layer{};
+            }
+            if (!away)
+                overlayKey += QStringLiteral("|todo|") + todoKey;
+        }
+        const bool todoMoving = progress(todoAt, now, kCardMs) < 1.0f;
+        if (!todoMoving)
+            todoBefore = {};
+
         if (level == ladder::Level::Card) {
             QString title, detail;
             cv::Mat behind;
@@ -825,7 +924,20 @@ void Engine::outputLoop() {
         const bool stagePath = geom.behind >= 0.5f;
         const cv::Mat &stageScreen = screenShown ? screenFrame : lastScreen;
         const bool useLayout = (moving || shownKind != layout::Kind::Camera) && !stagePath;
-        const bool animating = moving || tagMoving || awayMoving || cardMoving;
+        // Center Stage: the crop follows you. Worked out again only for a
+        // new mask; it eases back out to the whole picture when turned
+        // off, and stays off in stage, where the screen's panel is part of
+        // the picture.
+        const bool framingOn = settings.centerStage && !stagePath && level != ladder::Level::Card;
+        if (framingOn && maskGen != framedGen) {
+            framingTarget = framing::target(probability, m_size);
+            framedGen = maskGen;
+        }
+        const cv::Rect2f crop = framer.step(framingOn ? framingTarget : cv::Rect2f(0, 0, float(m_size.width), float(m_size.height)),
+                                            m_size, std::chrono::duration<double>(now - framedAt).count());
+        framedAt = now;
+        const bool cropped = crop.width < m_size.width - 0.5f;
+        const bool animating = moving || tagMoving || awayMoving || cardMoving || todoMoving || framer.moving();
 
         // Compose only when something changed; otherwise the last frame goes
         // out again without being converted. A camera slower than the clock
@@ -852,10 +964,19 @@ void Engine::outputLoop() {
                 case ladder::Level::Effects: {
                     const bool usePicture = settings.effect == Settings::Picture && !picture.empty();
                     const bool stageHere = stagePath && !stageScreen.empty();
-                    mask = effects::shapeMask(probability, m_size, usePicture || stageHere, 0.5f, frame, settings.edgeTightness / 100.0f);
-                    // Last frame's `background` may be `picture` itself:
-                    // let go of it, so nothing below draws into the picture.
-                    if (background.data == picture.data)
+                    const bool studioOnly = settings.effect == Settings::Off && !stageHere;
+                    // The edge is fitted to the picture again only for a new
+                    // mask: a reused one is for a frame where nothing moved.
+                    const bool solid = usePicture || stageHere;
+                    if (maskGen != shapedGen || solid != shapedSolid || settings.edgeTightness != shapedTightness || mask.size() != m_size) {
+                        mask = effects::shapeMask(probability, m_size, solid, 0.5f, frame, settings.edgeTightness / 100.0f);
+                        shapedGen = maskGen;
+                        shapedSolid = solid;
+                        shapedTightness = settings.edgeTightness;
+                    }
+                    // Last frame's `background` may be `picture` or `frame`
+                    // itself: let go of it, so nothing below draws into them.
+                    if (background.data == picture.data || background.data == frame.data)
                         background.release();
                     if (usePicture && stageHere)
                         // A little softer than you and the screen: it reads as further away.
@@ -864,13 +985,20 @@ void Engine::outputLoop() {
                         background = picture;
                     else if (settings.effect == Settings::Blur)
                         effects::blurBackground(frame, settings.blur, background);
+                    else if (studioOnly)
+                        // Studio Light alone: the room as it is, only dimmed.
+                        background = frame;
                     else
                         // Stage with no effect: the room, softened a little.
                         effects::blurBackground(frame, 10, background);
-                    if (settings.dimBackground > 0) {
-                        // A copy for a picture: `picture` is reused every frame.
+                    // Studio Light dims the room as much as 0.6 of its own
+                    // strength, or more when Dim behind asks for more.
+                    const int dim = std::max(settings.dimBackground, settings.studioLight * 6 / 10);
+                    if (dim > 0) {
+                        // A copy for a picture: `picture` is reused every
+                        // frame, and `frame` is drawn over it.
                         cv::Mat dimmed;
-                        background.convertTo(dimmed, -1, 1.0 - settings.dimBackground * 0.0065, 0);
+                        background.convertTo(dimmed, -1, 1.0 - dim * 0.0065, 0);
                         background = dimmed;
                     }
                     if (stageHere) {
@@ -880,7 +1008,24 @@ void Engine::outputLoop() {
                         layout::drawPanel(background, stageScreen, geom.screen, geom.screenAlpha, screenShown ? screenSeq : -1);
                     }
                     effects::composite(frame, background, mask, cam);
-                    effects::lightWrap(cam, background, mask, usePicture ? 0.3f : 0.2f);
+                    // The room's light over your edge, so the cutout sits in
+                    // the scene. Not for Studio Light alone: the room is
+                    // already the one around you.
+                    if (!studioOnly) {
+                        // A picture's light is the same every frame: worked
+                        // out once, not 30 times a second. `softFor` holds
+                        // on to the picture it was made from, so a new
+                        // picture can't come at the same address.
+                        const bool still = background.data == picture.data;
+                        if (!still || softFor.data != picture.data || softSeq != pictureSeq || soft.size() != background.size()) {
+                            soft = effects::softLight(background);
+                            softFor = still ? picture : cv::Mat();
+                            softSeq = pictureSeq;
+                        }
+                        effects::lightWrapSoft(cam, soft, mask, usePicture ? 0.3f : 0.2f);
+                    }
+                    if (settings.studioLight > 0)
+                        studio.apply(cam, mask, settings.studioLight);
                     break;
                 }
                 case ladder::Level::Softened:
@@ -896,6 +1041,8 @@ void Engine::outputLoop() {
                     break;
                 }
             }
+            if (cameraShown && cropped)
+                framing::apply(cam, crop, cam);
             if (useLayout)
                 layout::draw(geom, screenShown ? screenFrame : lastScreen, cameraShown ? cameraOut : cv::Mat(), m_size, out);
             else if (stagePath && level != ladder::Level::Effects && !fullyAway)
@@ -926,6 +1073,13 @@ void Engine::outputLoop() {
                     const bool cardIn = cardBefore.empty(), cardOut = cardLayer.empty();
                     overlay::blend(out, cardBefore, 1.0f - c, {cardOut ? int(std::lround(c * across)) : 0, 0});
                     overlay::blend(out, cardLayer, c, {cardIn ? int(std::lround((1.0f - c) * across)) : 0, 0});
+                    // The to-do card, the same way from its own side.
+                    const float d = layout::ease(progress(todoAt, now, kCardMs));
+                    const bool todoFromLeft = todoCorner == overlay::Corner::TopLeft || todoCorner == overlay::Corner::BottomLeft;
+                    const int todoAcross = (todoFromLeft ? -1 : 1) * std::max(8, m_size.width / 40);
+                    const bool todoIn = todoBefore.empty(), todoOut = todoLayer.empty();
+                    overlay::blend(out, todoBefore, 1.0f - d, {todoOut ? int(std::lround(d * todoAcross)) : 0, 0});
+                    overlay::blend(out, todoLayer, d, {todoIn ? int(std::lround((1.0f - d) * todoAcross)) : 0, 0});
                 }
                 if (awayMix >= 0.996f)
                     std::swap(out, awayFrame);

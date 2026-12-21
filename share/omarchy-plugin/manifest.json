@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "mael.halo",
+  "name": "Halo",
+  "version": "1.0.0",
+  "author": "mael",
+  "license": "MIT",
+  "description": "Halo's camera in the bar: whether a call is watching, the effect, your status and a focus countdown",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Halo",
+    "description": "Whether a call is watching your camera, with Halo's effect, status and focus countdown a click away",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

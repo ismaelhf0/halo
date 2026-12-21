@@ -41,4 +41,17 @@ struct DoctorInput {
 };
 QList<Check> doctor(const DoctorInput &in);
 
+// `halo setup`: the bar widget's id, and the /dev/video camera that
+// `--device` adds, with the files it writes.
+inline constexpr char kPluginId[] = "mael.halo";
+inline constexpr int kDeviceNumber = 40;
+inline constexpr char kModprobeFile[] = "/etc/modprobe.d/halo.conf";
+inline constexpr char kModulesLoadFile[] = "/etc/modules-load.d/halo.conf";
+QString modprobeConf(const QString &label);
+
+// What `halo watch` prints for the bar: the few things a bar widget shows,
+// from the engine's reply (or {} when it isn't running). The status is
+// translated and has no countdown; the widget counts down from focusEndsAt.
+QJsonObject barSummary(const QJsonObject &reply, qint64 nowMs);
+
 }  // namespace cli

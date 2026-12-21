@@ -318,6 +318,98 @@ Layer nowPlaying(const QString &title, const QString &artist, const QImage &art,
     return {toMat(image, flip), at};
 }
 
+Layer todoList(const QString &title, const QList<TodoRow> &rows, Corner corner, cv::Size frame, const QColor &accent,
+               bool flip, double scale, int push) {
+    if (rows.isEmpty() || frame.empty())
+        return {};
+    // 1 at 720p and the default size. A long list shrinks to fit the
+    // frame's height rather than run off it.
+    double u = frame.height / 720.0 * scale;
+    const int margin = std::max(8, frame.height / 30);
+    auto rowsHeight = [&](double unit) {
+        return (14 + 30 + 8 + rows.size() * 34 + 14) * unit;
+    };
+    u = std::min(u, (frame.height - 2 * margin - push) / std::max(1.0, rowsHeight(1.0)));
+    if (u <= 0.05)
+        return {};
+    const int pad = std::max(6, int(std::lround(16 * u)));
+    const QFont titleFont = textFont(std::max(9, int(std::lround(20 * u))), QFont::Bold);
+    const QFont itemFont = textFont(std::max(9, int(std::lround(22 * u))), QFont::Normal);
+    QFont doneFont = itemFont;
+    doneFont.setStrikeOut(true);
+    QFont currentFont = itemFont;
+    currentFont.setWeight(QFont::Bold);
+    const QFontMetrics tm(titleFont), im(currentFont);
+    const int rowH = std::max(im.height(), int(std::lround(34 * u)));
+    const int box = int(std::lround(im.height() * 0.72));
+    const int gap = int(std::lround(10 * u));
+
+    int done = 0;
+    int widest = 0;
+    for (const TodoRow &r : rows) {
+        done += r.done;
+        widest = std::max(widest, im.horizontalAdvance(r.text));
+    }
+    const QString heading = QStringLiteral("%1  %2/%3").arg(title).arg(done).arg(rows.size());
+    const int maxText = std::max(int(140 * u), int(frame.width * 0.36));
+    const int textW = std::clamp(std::max(widest, tm.horizontalAdvance(heading) - box - gap), int(160 * u), maxText);
+    const int cardW = pad + box + gap + textW + pad;
+    const int cardH = pad + tm.height() + int(std::lround(8 * u)) + rowH * int(rows.size()) + pad;
+
+    QImage image(cardW, cardH, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    {
+        QPainterPath card;
+        const double radius = 18 * u;
+        card.addRoundedRect(QRectF(0, 0, cardW, cardH), radius, radius);
+        p.fillPath(card, QColor(14, 14, 14, 205));
+    }
+    p.setFont(titleFont);
+    p.setPen(QColor(200, 200, 200));
+    p.drawText(QRect(pad, pad, cardW - 2 * pad, tm.height()), Qt::AlignVCenter | Qt::AlignLeft,
+               tm.elidedText(heading, Qt::ElideRight, cardW - 2 * pad));
+
+    int y = pad + tm.height() + int(std::lround(8 * u));
+    const double line = std::max(1.5, 2.2 * u);
+    for (const TodoRow &r : rows) {
+        const QRectF check(pad, y + (rowH - box) / 2.0, box, box);
+        if (r.done) {
+            // A filled circle with a tick.
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 110));
+            p.drawEllipse(check);
+            QPainterPath tick;
+            tick.moveTo(check.left() + box * 0.27, check.top() + box * 0.52);
+            tick.lineTo(check.left() + box * 0.44, check.top() + box * 0.69);
+            tick.lineTo(check.left() + box * 0.74, check.top() + box * 0.34);
+            p.setPen(QPen(QColor(14, 14, 14), line * 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(tick);
+        } else {
+            // An empty ring; the task being worked on, filled with the accent.
+            p.setBrush(r.current ? QBrush(accent) : QBrush(Qt::NoBrush));
+            p.setPen(QPen(r.current ? accent : QColor(255, 255, 255, 200), line));
+            p.drawEllipse(check.adjusted(line / 2, line / 2, -line / 2, -line / 2));
+        }
+        const QFont &font = r.done ? doneFont : r.current ? currentFont : itemFont;
+        p.setFont(font);
+        p.setPen(r.done ? QColor(255, 255, 255, 120) : Qt::white);
+        p.drawText(QRect(pad + box + gap, y, textW, rowH), Qt::AlignVCenter | Qt::AlignLeft,
+                   QFontMetrics(font).elidedText(r.text, Qt::ElideRight, textW));
+        y += rowH;
+    }
+    p.end();
+
+    const bool top = corner == Corner::TopLeft || corner == Corner::TopRight;
+    const bool left = corner == Corner::TopLeft || corner == Corner::BottomLeft;
+    const cv::Point at(left ? margin : frame.width - cardW - margin,
+                       top ? margin + push : frame.height - cardH - margin - push);
+    return {toMat(image, flip), at};
+}
+
 void blend(cv::Mat &bgr, const Layer &layer) {
     blend(bgr, layer, 1.0f, {0, 0});
 }

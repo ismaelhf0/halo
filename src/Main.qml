@@ -28,7 +28,11 @@ ApplicationWindow {
     // and darker still on dark ones, whatever the theme calls "lighter".
     readonly property color panel: theme.colors.dark_background || Qt.darker(theme.background, theme.light ? 1.04 : 1.25)
     // Single keys are off while you type your own status.
-    readonly property bool typing: ownWords.activeFocus
+    readonly property bool typing: ownWords.activeFocus || newTask.activeFocus
+    // The to-do list, and the task a running focus countdown is for.
+    readonly property var todos: win.s.todos || []
+    readonly property int todosDone: todos.filter(function(t) { return t.done }).length
+    function isCurrent(t) { return win.focusLeft > 0 && !t.done && t.text === win.s.focusTask }
     readonly property bool live: backend.connected
     property double now: Date.now()
     readonly property double focusLeft: Math.max(0, (s.focusEndsAt || 0) - now)
@@ -140,7 +144,8 @@ ApplicationWindow {
     Shortcut { sequence: "D"; enabled: !win.typing && win.live; onActivated: win.setLayout(win.s.layout && win.s.layout !== "camera" ? "camera" : "bubble") }
     Shortcut { sequence: "G"; enabled: !win.typing && win.live; onActivated: { backend.set("background", "next"); win.notify(qsTr("Next background")) } }
     Shortcut { sequence: "T"; enabled: !win.typing && win.live; onActivated: ownWords.forceActiveFocus() }
-    Shortcut { sequence: "Escape"; enabled: win.typing; onActivated: ownWords.focus = false }
+    Shortcut { sequence: "N"; enabled: !win.typing && win.live; onActivated: newTask.forceActiveFocus() }
+    Shortcut { sequence: "Escape"; enabled: win.typing; onActivated: { ownWords.focus = false; newTask.focus = false } }
 
     Item {
         anchors.fill: parent
@@ -462,6 +467,114 @@ ApplicationWindow {
                                 text: qsTr("Stop")
                                 enabled: win.focusLeft > 0
                                 onClicked: win.focusFor("stop")
+                            }
+                        }
+
+                        // The to-do list, shown on the camera as a card.
+                        SectionTitle {
+                            text: win.todos.length ? qsTr("to do · %1/%2").arg(win.todosDone).arg(win.todos.length) : qsTr("to do")
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                        }
+
+                        Repeater {
+                            model: win.todos
+                            delegate: RowLayout {
+                                id: taskRow
+                                required property var modelData
+                                required property int index
+                                objectName: "task_" + index
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 14
+                                Layout.rightMargin: 20
+                                spacing: 4
+                                CheckBox {
+                                    checked: !!taskRow.modelData.done
+                                    focusPolicy: Qt.NoFocus
+                                    onToggled: backend.set("todoToggle", taskRow.index + 1)
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: (win.isCurrent(taskRow.modelData) ? "▸ " : "") + taskRow.modelData.text
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    font.strikeout: !!taskRow.modelData.done
+                                    font.bold: win.isCurrent(taskRow.modelData)
+                                    color: taskRow.modelData.done ? win.muted : (win.isCurrent(taskRow.modelData) ? theme.accent : theme.foreground)
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: backend.set("todoToggle", taskRow.index + 1)
+                                    }
+                                }
+                                Chip {
+                                    text: "↑"
+                                    visible: taskRow.index > 0
+                                    onClicked: backend.set("todoTop", taskRow.index + 1)
+                                }
+                                Chip {
+                                    text: "✕"
+                                    onClicked: backend.set("todoRemove", taskRow.index + 1)
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            TextField {
+                                id: newTask
+                                objectName: "newTask"
+                                Layout.fillWidth: true
+                                enabled: win.todos.length < 12
+                                placeholderText: win.todos.length < 12 ? qsTr("Add a task (N)") : qsTr("The list is full")
+                                maximumLength: 80
+                                Material.roundedScale: theme.radius
+                                // Stays in the field, for the next task;
+                                // Escape leaves it.
+                                onAccepted: {
+                                    if (text.trim() !== "")
+                                        backend.set("todoAdd", text.trim())
+                                    text = ""
+                                }
+                            }
+                            Chip {
+                                objectName: "clearDone"
+                                text: qsTr("Clear done")
+                                enabled: win.todosDone > 0
+                                onClicked: backend.set("todoClear", "done")
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 14
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            Switch {
+                                objectName: "todoShow"
+                                text: qsTr("On the camera")
+                                checked: win.s.todoShow !== false
+                                focusPolicy: Qt.NoFocus
+                                onToggled: backend.set("todo", checked)
+                            }
+                            Item { Layout.fillWidth: true }
+                            Repeater {
+                                // As the people watching see it, like the status corner.
+                                model: [
+                                    { id: "top-left", label: "↖" },
+                                    { id: "top-right", label: "↗" },
+                                    { id: "bottom-left", label: "↙" },
+                                    { id: "bottom-right", label: "↘" }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    text: modelData.label
+                                    enabled: win.s.todoShow !== false
+                                    on: (win.s.todoCorner || "top-left") === modelData.id
+                                    onClicked: backend.set("todoCorner", modelData.id)
+                                }
                             }
                         }
 
@@ -1012,6 +1125,15 @@ ApplicationWindow {
                             onToggled: backend.set("autoLight", checked)
                         }
 
+                        Switch {
+                            objectName: "centerStage"
+                            Layout.leftMargin: 14
+                            text: qsTr("Center Stage: the picture follows me")
+                            checked: !!win.s.centerStage
+                            focusPolicy: Qt.NoFocus
+                            onToggled: backend.set("centerStage", checked)
+                        }
+
                         // The picture, tuned in software: the Mac's camera has
                         // no controls of its own.
                         Repeater {
@@ -1022,7 +1144,8 @@ ApplicationWindow {
                                 { key: "warmth", label: qsTr("Warmth"), from: -100 },
                                 { key: "shadows", label: qsTr("Shadows"), from: 0 },
                                 { key: "sharpness", label: qsTr("Sharpness"), from: 0 },
-                                { key: "denoise", label: qsTr("Noise"), from: 0 }
+                                { key: "denoise", label: qsTr("Noise"), from: 0 },
+                                { key: "studioLight", label: qsTr("Studio light"), from: 0 }
                             ]
                             delegate: RowLayout {
                                 id: tuneRow
@@ -1194,6 +1317,7 @@ ApplicationWindow {
                 model: [
                     { keys: "B", action: qsTr("Be right back, or back") },
                     { keys: "T", action: qsTr("Type your own status") },
+                    { keys: "N", action: qsTr("Add a task") },
                     { keys: "0", action: qsTr("Clear the status") },
                     { keys: "F", action: qsTr("Flip the status text") },
                     { keys: "= / -", action: qsTr("Status text bigger or smaller") },

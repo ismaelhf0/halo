@@ -13,6 +13,7 @@
 #include "crashguard.h"
 #include "devices.h"
 #include "effects.h"
+#include "framing.h"
 #include "engine.h"
 #include "enginehost.h"
 #include "ladder.h"
@@ -169,6 +170,195 @@ private slots:
         nodes << devices::Node{"/dev/video43", "Halo Camera", "v4l2 loopback", true, false};
         QCOMPARE(devices::pickOutput(nodes, "Halo Camera"), QStringLiteral("/dev/video43"));
         QCOMPARE(devices::pickCamera(nodes, "/dev/video99"), QStringLiteral("/dev/video0"));
+    }
+
+    // --- quality ------------------------------------------------------
+
+    void studioLightAloneNeverHidesTheRoom() {
+        ladder::Input in;
+        in.haveFrame = true;
+        in.effectOn = true;
+        in.maskAvailable = true;
+        in.maskAgeMs = -1;
+        // Blur with no mask yet: the room is softened, never shown raw.
+        QCOMPARE(ladder::decide(in), ladder::Level::Softened);
+        // Studio Light alone with no mask: the camera as it is.
+        in.hidesRoom = false;
+        QCOMPARE(ladder::decide(in), ladder::Level::Passthrough);
+        in.maskAgeMs = 10;
+        QCOMPARE(ladder::decide(in), ladder::Level::Effects);
+    }
+
+    void centerStageFramesTheHeadAndShoulders() {
+        const cv::Size frame(1280, 720);
+        // Nobody: the whole picture.
+        cv::Mat prob(144, 256, CV_32F, cv::Scalar(0));
+        QCOMPARE(framing::target(prob, frame), cv::Rect2f(0, 0, 1280, 720));
+        // Someone on the right: shoulders 40 wide from row 40 down.
+        cv::rectangle(prob, cv::Rect(170, 40, 40, 104), cv::Scalar(1), cv::FILLED);
+        const cv::Rect2f t = framing::target(prob, frame);
+        QVERIFY(t.width < 1280 && t.width >= 640);            // zoomed in, at most 2x
+        QVERIFY(std::abs(t.width / t.height - 16.0f / 9.0f) < 0.01f);
+        QVERIFY(t.x + t.width / 2 > 900);                        // centred on them
+        QVERIFY(t.y < 40 * 5 && t.y + t.height > 40 * 5);        // the head inside, with room above
+        QVERIFY(t.x >= 0 && t.y >= 0 && t.x + t.width <= 1280.5f && t.y + t.height <= 720.5f);
+    }
+
+    void centerStageMovesOnlyForARealMove() {
+        const cv::Size frame(1280, 720);
+        framing::Follower f;
+        const cv::Rect2f a(200, 50, 800, 450);
+        QCOMPARE(f.step(a, frame, 0.033), a);  // the first target is taken at once
+        // A nod: well inside the dead zone, so the picture stays.
+        QCOMPARE(f.step(cv::Rect2f(230, 60, 800, 450), frame, 0.033), a);
+        QVERIFY(!f.moving());
+        // Leaning over: it glides there, not jumps, and arrives.
+        const cv::Rect2f b(450, 50, 800, 450);
+        const cv::Rect2f first = f.step(b, frame, 0.033);
+        QVERIFY(first.x > a.x && first.x < b.x);
+        QVERIFY(f.moving());
+        cv::Rect2f now;
+        for (int i = 0; i < 60; ++i)
+            now = f.step(b, frame, 0.033);
+        QCOMPARE(now, b);
+        QVERIFY(!f.moving());
+    }
+
+    void studioLightLiftsOnlyThePerson() {
+        cv::Mat bgr(20, 40, CV_8UC3, cv::Scalar(60, 60, 60));
+        cv::Mat mask(20, 40, CV_32F, cv::Scalar(0));
+        mask.colRange(20, 40).setTo(1.0f);
+        effects::StudioLight light;
+        light.apply(bgr, mask, 80);
+        QCOMPARE(int(bgr.at<cv::Vec3b>(10, 5)[1]), 60);
+        QVERIFY(bgr.at<cv::Vec3b>(10, 30)[1] > 75);
+        Settings s;
+        QVERIFY(s.set("studioLight", "70").isEmpty());
+        QCOMPARE(s.studioLight, 70);
+        QVERIFY(!s.set("studioLight", "170").isEmpty());
+        QVERIFY(s.set("centerStage", "on").isEmpty());
+        QVERIFY(s.centerStage);
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+    }
+
+    // --- to-do list ----------------------------------------------------
+
+    void todoListKeepsItsOrderAndLimits() {
+        Settings s;
+        QVERIFY(s.set("todoAdd", "  write   the report ").isEmpty());
+        QVERIFY(s.set("todoAdd", "reply to Ana").isEmpty());
+        QVERIFY(s.set("todoAdd", "book the room").isEmpty());
+        QCOMPARE(s.todos.size(), 3);
+        QCOMPARE(s.todos[0].text, QStringLiteral("write the report"));  // spaces tidied
+        QVERIFY(!s.set("todoAdd", "   ").isEmpty());
+        QVERIFY(s.set("todoDone", "1").isEmpty());
+        QVERIFY(s.todos[0].done);
+        QVERIFY(!s.set("todoDone", "4").isEmpty());
+        QVERIFY(!s.set("todoDone", "0").isEmpty());
+        QVERIFY(s.set("todoTop", "3").isEmpty());
+        QCOMPARE(s.todos[0].text, QStringLiteral("book the room"));
+        QVERIFY(s.set("todoToggle", "2").isEmpty());
+        QVERIFY(!s.todos[1].done);
+        QVERIFY(s.set("todoRemove", "1").isEmpty());
+        QCOMPARE(s.todos.size(), 2);
+        QCOMPARE(Settings::fromJson(s.toJson()), s);
+        for (int i = s.todos.size(); i < Settings::kMaxTodos; ++i)
+            QVERIFY(s.set("todoAdd", QString::number(i)).isEmpty());
+        QVERIFY(!s.set("todoAdd", "one too many").isEmpty());
+        s.set("todoDone", "2");
+        QVERIFY(s.set("todoClear", "done").isEmpty());
+        QVERIFY(std::none_of(s.todos.begin(), s.todos.end(), [](const Todo &t) { return t.done; }));
+        QVERIFY(s.set("todoClear", "all").isEmpty());
+        QVERIFY(s.todos.isEmpty());
+    }
+
+    void focusIsForTheFirstOpenTask() {
+        Settings s;
+        s.set("todoAdd", "done already");
+        s.set("todoAdd", "write the report");
+        s.set("todoAdd", "reply to Ana");
+        s.set("todoDone", "1");
+        const qint64 now = 1'000'000;
+        QVERIFY(s.set("focus", "25", now).isEmpty());
+        QCOMPARE(s.focusTask, QStringLiteral("write the report"));
+        QCOMPARE(s.currentTodo(now), 1);
+        // Moving tasks around keeps the session on the same one.
+        s.set("todoTop", "3");
+        QCOMPARE(s.currentTodo(now), 2);
+        // Once the countdown is over, nothing is being worked on.
+        QCOMPARE(s.currentTodo(now + 26 * 60'000), -1);
+        QVERIFY(s.finishTodo("write the report"));
+        QVERIFY(!s.finishTodo("write the report"));
+        QCOMPARE(s.currentTodo(now), -1);
+        // The bar is told, with the task being worked on.
+        s.set("focus", "10", now);
+        const QJsonObject bar = cli::barSummary({{"ok", true}, {"settings", s.toJson()}, {"state", QJsonObject{}}}, now);
+        QCOMPARE(bar.value("todos").toArray().size(), 3);
+        QCOMPARE(bar.value("currentTodo").toInt(), 0);  // "reply to Ana", now on top
+    }
+
+    void todoCardFitsTheFrame() {
+        const cv::Size frame(1280, 720);
+        QVERIFY(overlay::todoList("To do", {}, overlay::Corner::TopLeft, frame, Qt::red, false).empty());
+        QList<overlay::TodoRow> rows;
+        for (int i = 0; i < Settings::kMaxTodos; ++i)
+            rows.append({QString(80, 'w'), i % 3 == 0, i == 1});
+        for (const overlay::Corner corner : {overlay::Corner::TopLeft, overlay::Corner::BottomRight}) {
+            const overlay::Layer card = overlay::todoList("To do", rows, corner, frame, Qt::red, false, 3.0, 100);
+            QVERIFY(!card.empty());
+            QVERIFY(card.at.x >= 0 && card.at.y >= 0);
+            QVERIFY(card.at.x + card.bgra.cols <= frame.width && card.at.y + card.bgra.rows <= frame.height);
+        }
+    }
+
+    // --- watch --------------------------------------------------------
+
+    void barSummaryForTheBar() {
+        QCOMPARE(cli::barSummary({}, 0), (QJsonObject{{"running", false}}));
+        const qint64 now = 1'000'000;
+        QJsonObject settings{{"effect", "blur"}, {"status", "deepwork"}, {"focusEndsAt", double(now + 60'000)},
+                             {"layout", "bubble"}};
+        QJsonObject state{{"level", "effect"}, {"camera", "ok"}, {"readers", QJsonArray{"Discord"}}, {"screen", "ok"}};
+        QJsonObject bar = cli::barSummary({{"ok", true}, {"settings", settings}, {"state", state}}, now);
+        QCOMPARE(bar.value("running").toBool(), true);
+        QCOMPARE(bar.value("live").toBool(), true);
+        QCOMPARE(bar.value("effect").toString(), QStringLiteral("blur"));
+        QCOMPARE(bar.value("screen").toString(), QStringLiteral("bubble"));
+        QCOMPARE(qint64(bar.value("focusEndsAt").toDouble()), now + 60'000);
+        // The bar counts down by itself: no clock in the title, so it
+        // doesn't change every second.
+        QVERIFY(bar.value("statusTitle").toString().contains("Deep work"));
+        QVERIFY(!bar.value("statusTitle").toString().contains(":"));
+        // A finished countdown and a stopped screen are left out.
+        settings["focusEndsAt"] = double(now - 1);
+        state["screen"] = "off";
+        state["readers"] = QJsonArray{};
+        bar = cli::barSummary({{"ok", true}, {"settings", settings}, {"state", state}}, now);
+        QCOMPARE(bar.value("focusEndsAt").toDouble(), 0.0);
+        QCOMPARE(bar.value("screen").toString(), QString());
+        QCOMPARE(bar.value("live").toBool(), false);
+        // An away status, shown as the card, still names itself.
+        settings["status"] = "brb";
+        bar = cli::barSummary({{"ok", true}, {"settings", settings}, {"state", state}}, now);
+        QVERIFY(!bar.value("statusTitle").toString().isEmpty());
+    }
+
+    // --- setup --------------------------------------------------------
+
+    void setupWritesOneDriverConfig() {
+        const QString conf = cli::modprobeConf("Halo \"x\"");
+        QCOMPARE(conf.count("options v4l2loopback"), 1);
+        QVERIFY(conf.contains("video_nr=40"));
+        QVERIFY(conf.contains("card_label=\"Halo x\""));  // no quote can end the label early
+        QVERIFY(conf.contains("exclusive_caps=1"));
+        Settings s;
+        QVERIFY(s.set("output", "/dev/video40").isEmpty());
+        QCOMPARE(s.output, QStringLiteral("/dev/video40"));
+        QVERIFY(!s.set("output", "/etc/passwd").isEmpty());
+        QVERIFY(!s.set("output", "/dev/video40; rm").isEmpty());
+        QCOMPARE(s.output, QStringLiteral("/dev/video40"));
+        QVERIFY(s.set("output", "off").isEmpty());
+        QVERIFY(s.output.isEmpty());
     }
 
     // --- doctor -------------------------------------------------------

@@ -80,4 +80,6 @@ install(FILES share/halo.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applicatio
 configure_file(share/halo.service.in ${CMAKE_BINARY_DIR}/halo.service @ONLY)
 install(FILES ${CMAKE_BINARY_DIR}/halo.service DESTINATION ${CMAKE_INSTALL_DATADIR}/systemd/user)
 install(FILES share/halo.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+# The Omarchy bar widget; `halo setup` copies it into the user's plugins.
+install(DIRECTORY share/omarchy-plugin/ DESTINATION ${CMAKE_INSTALL_DATADIR}/halo/omarchy-plugin)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/halo)

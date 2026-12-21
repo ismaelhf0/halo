@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QImage>
+#include <QList>
 #include <QString>
 
 #include <opencv2/core.hpp>
@@ -42,6 +43,18 @@ Layer away(const QString &title, const QString &detail, cv::Size frame, bool fli
 // `scale` 1 is the default size; the card is kept within the frame.
 Layer nowPlaying(const QString &title, const QString &artist, const QImage &art, bool spotify, double progress, Corner corner,
                  cv::Size frame, bool flip, double scale = 1.0, int push = 0, bool column = false);
+
+// The to-do card: `title` over the tasks, each with a tick when done (its
+// words struck through and dimmed), and the one being worked on marked in
+// `accent`. In `corner`, moved `push` pixels towards the middle when other
+// cards sit in that corner. Kept within the frame: long words are cut.
+struct TodoRow {
+    QString text;
+    bool done = false;
+    bool current = false;
+};
+Layer todoList(const QString &title, const QList<TodoRow> &rows, Corner corner, cv::Size frame, const QColor &accent,
+               bool flip, double scale = 1.0, int push = 0);
 
 // Draws `layer` over `bgr`, in place. A layer that falls partly outside the
 // frame is clipped.

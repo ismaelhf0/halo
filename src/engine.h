@@ -86,6 +86,7 @@ public:
         int maskFailuresToGiveUp = 5; // model errors in a row before safe mode
         int awayMs = 10000;           // nobody in the picture this long: away
         int presenceHz = 5;           // model rate when it only watches for you
+        int stillReuse = 3;           // frames in a row the mask is reused while nothing moves
     };
 
     Engine(Parts parts, const Settings &settings, bool safeMode, QObject *parent = nullptr);
@@ -156,6 +157,8 @@ private:
     // you even when you move, instead of trailing a frame behind.
     cv::Mat m_maskFrame;
     long m_maskFrameSeq = -1;
+    // Counts the model's runs; a mask reused for a still frame keeps it.
+    long m_maskGen = 0;
     bool m_maskBroken = false;
     std::atomic<int> m_maskMs{0};
     std::atomic<int> m_maskHz{15};

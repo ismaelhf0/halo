@@ -35,6 +35,22 @@ cv::Mat guidedFilter(const cv::Mat &guide, const cv::Mat &p, int radius, float e
 // A little of the background's light over the person's edge, so the cutout
 // sits in the scene instead of looking pasted on. In place on `out`.
 void lightWrap(cv::Mat &out, const cv::Mat &background, const cv::Mat &mask, float strength = 0.35f);
+// The same, with the background's light already worked out by
+// softLight(): for a background that stays the same from frame to frame.
+// Studio Light's lift on the person: shadows opened and a touch of light
+// added, through `mask`, at 0..100. In place on `bgr`. Its table is kept
+// between frames.
+class StudioLight {
+public:
+    void apply(cv::Mat &bgr, const cv::Mat &mask, int strength);
+
+private:
+    cv::Mat m_lut, m_lifted, m_inverse;
+    int m_strength = -1;
+};
+
+void lightWrapSoft(cv::Mat &out, const cv::Mat &soft, const cv::Mat &mask, float strength);
+cv::Mat softLight(const cv::Mat &background);
 
 // How the picture is tuned, for a camera with no controls of its own. Each
 // is -100..100 with 0 for unchanged, except sharpness and shadows, 0..100.

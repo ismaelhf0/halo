@@ -8,7 +8,9 @@ Level decide(const Input &in) {
     if (!in.effectOn)
         return Level::Passthrough;
     if (!in.maskAvailable || in.maskAgeMs < 0 || in.maskAgeMs > maskStaleMs)
-        return Level::Softened;
+        // Only an effect that hides the room has it to hide; Studio Light
+        // alone shows the camera as it is.
+        return in.hidesRoom ? Level::Softened : Level::Passthrough;
     return Level::Effects;
 }
 

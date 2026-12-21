@@ -26,6 +26,16 @@ int main(int argc, char *argv[]) {
     // arguments, so commands that need no window run offscreen. The engine
     // still needs QGuiApplication, not QCoreApplication: it draws the text
     // on its cards with QPainter and the desktop's fonts.
+    // `halo watch` runs as long as the bar does, once per monitor: it needs
+    // no fonts or painting, so it skips QGuiApplication and its memory.
+    if (args.value(0) == QLatin1String("watch")) {
+        QCoreApplication app(argc, argv);
+        app.setApplicationName("halo");
+        Translator translator;
+        app.installTranslator(&translator);
+        return cli::run(args);
+    }
+
     const bool headless = cli::isHeadless(args);
     if (headless)
         qputenv("QT_QPA_PLATFORM", "offscreen");

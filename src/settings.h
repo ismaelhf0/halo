@@ -7,6 +7,13 @@
 // What the user chose, kept by the engine in ~/.config/halo/settings.json.
 // Every value is checked on the way in, so a hand-edited or damaged file
 // can't stop the camera: anything unreadable takes its default.
+// One task on the to-do list.
+struct Todo {
+    QString text;
+    bool done = false;
+    bool operator==(const Todo &) const = default;
+};
+
 struct Settings {
     enum Effect { Off = 0, Blur = 1, Picture = 2 };
 
@@ -81,6 +88,26 @@ struct Settings {
     // of the room's edge show, -50..50. Steadiness: 0 follows fast moves at
     // once, 100 keeps the edge calm. Dim: how much darker the background
     // is drawn, 0..100.
+    // The to-do list, in order; shown on the camera as a card when
+    // `todoShow` and it isn't empty. The task a focus countdown is for, by
+    // its words, so editing the list never points it at another one.
+    QList<Todo> todos;
+    bool todoShow = true;
+    QString todoCorner = QStringLiteral("top-left");
+    QString focusTask;
+    static constexpr int kMaxTodos = 12;
+    static constexpr int kTodoLength = 80;
+    // The task being worked on: the focus countdown's, while one runs and
+    // it is still open; -1 for none.
+    int currentTodo(qint64 nowMs) const;
+    // Ticks off the open task with these words; false when there is none.
+    bool finishTodo(const QString &text);
+
+    // Center Stage: the picture follows you, cropped to your head and
+    // shoulders. Studio Light: you lifted and the room dimmed, 0..100.
+    bool centerStage = false;
+    int studioLight = 0;
+
     int edgeTightness = 0;
     int steadiness = 50;
     int dimBackground = 0;

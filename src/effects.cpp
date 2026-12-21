@@ -84,19 +84,48 @@ cv::Mat shapeMask(const cv::Mat &probability, cv::Size size, bool solid, float t
     return mask;
 }
 
-void lightWrap(cv::Mat &out, const cv::Mat &background, const cv::Mat &mask, float strength) {
-    CV_Assert(out.size() == background.size() && out.size() == mask.size());
+cv::Mat softLight(const cv::Mat &background) {
+    cv::Mat soft;
+    cv::resize(background, soft, cv::Size(), 0.25, 0.25, cv::INTER_AREA);
+    cv::GaussianBlur(soft, soft, cv::Size(0, 0), 3);
+    cv::resize(soft, soft, background.size(), 0, 0, cv::INTER_LINEAR);
+    return soft;
+}
+
+void lightWrapSoft(cv::Mat &out, const cv::Mat &soft, const cv::Mat &mask, float strength) {
+    CV_Assert(out.size() == soft.size() && out.size() == mask.size());
     // Strongest just inside the edge, where the mask is part way: 4m(1-m)
     // peaks at the middle of the edge and is 0 inside and outside.
     cv::Mat band;
     cv::multiply(mask, 1.0f - mask, band, 4.0 * strength);
     cv::Mat keep;
     cv::subtract(1.0f, band, keep);
-    cv::Mat soft;
-    cv::resize(background, soft, cv::Size(), 0.25, 0.25, cv::INTER_AREA);
-    cv::GaussianBlur(soft, soft, cv::Size(0, 0), 3);
-    cv::resize(soft, soft, out.size(), 0, 0, cv::INTER_LINEAR);
     cv::blendLinear(soft, out, band, keep, out);
+}
+
+void lightWrap(cv::Mat &out, const cv::Mat &background, const cv::Mat &mask, float strength) {
+    CV_Assert(out.size() == background.size());
+    lightWrapSoft(out, softLight(background), mask, strength);
+}
+
+void StudioLight::apply(cv::Mat &bgr, const cv::Mat &mask, int strength) {
+    strength = std::clamp(strength, 0, 100);
+    if (strength == 0 || bgr.empty() || mask.size() != bgr.size())
+        return;
+    if (strength != m_strength) {
+        // Gamma below 1 opens the shadows of a face lit from one side or
+        // from behind; the gain is the light. Highlights stay below white.
+        const float k = strength / 100.0f;
+        const float gamma = 1.0f / (1.0f + 0.45f * k);
+        const float gain = 1.0f + 0.10f * k;
+        m_lut.create(1, 256, CV_8U);
+        for (int i = 0; i < 256; ++i)
+            m_lut.at<uchar>(0, i) = cv::saturate_cast<uchar>(std::min(250.0f, 255.0f * std::pow(i / 255.0f, gamma) * gain));
+        m_strength = strength;
+    }
+    cv::LUT(bgr, m_lut, m_lifted);
+    cv::subtract(1.0f, mask, m_inverse);
+    cv::blendLinear(m_lifted, bgr, mask, m_inverse, bgr);
 }
 
 void tune(cv::Mat &bgr, const Tuning &t, float gain) {

@@ -63,6 +63,15 @@ private:
     // Shows what's playing as the status, and pauses it for calls, as the
     // settings say.
     void syncMusic();
+    // When a focus countdown for a task ends, a notification asks whether
+    // it's done; Done ticks it off.
+    void armFocusEnd(const Settings &settings);
+    void focusEnded();
+
+private slots:
+    void notificationAction(uint id, const QString &action);
+
+private:
 
     Options m_options;
     std::unique_ptr<Engine> m_engine;
@@ -78,4 +87,7 @@ private:
     QSet<quintptr> m_holds;
     QTimer m_healthy;
     QTimer m_broadcast;
+    QTimer m_focusEnd;
+    uint m_focusNote = 0;       // the notification asking, while it's up
+    QString m_focusNoteTask;
 };

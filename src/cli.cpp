@@ -4,19 +4,24 @@
 #include "devices.h"
 #include "enginehost.h"
 #include "settings.h"
+#include "status.h"
 #include "theme.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSocketNotifier>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QThread>
 
 #include <csignal>
@@ -24,6 +29,7 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -64,14 +70,17 @@ const char *usage =
     "                         brightness|contrast|saturation|warmth -100-100\n"
     "                         sharpness|shadows|denoise 0-100\n"
     "                         flicker off|50|60\n"
+    "                         output /dev/videoN|off (from the next start)\n"
     "                         autoLight on|off\n"
+    "                         centerStage on|off (the picture follows you)\n"
+    "                         studioLight 0-100 (you lifted, the room dimmed)\n"
     "                         edgeTightness -50-50\n"
     "                         steadiness|dimBackground 0-100\n"
     "                         tuning reset\n"
     "  toggle               turn the effect off or back on\n"
     "  say PRESET|TEXT|off  put a status on the camera: brb, working, deepwork,\n"
     "                       creative, debugging, shipping, thinking, meeting,\n"
-    "                       eating, listening, dnd, lunch, or your own words\n"
+    "                       call, eating, listening, dnd, lunch, or your own words\n"
     "  focus MINUTES|stop   show a focus countdown on the camera\n"
     "  flip                 mirror the status text, for an app that mirrors you\n"
     "  size bigger|smaller|reset|PERCENT\n"
@@ -86,8 +95,17 @@ const char *usage =
     "                       behind you, in front of the background), or\n"
     "                       screen (no camera);\n"
     "                       pick asks which monitor or window again\n"
+    "  todo [add TEXT|done N|undo N|remove N|top N|clear [done|all]|\n"
+    "       show on|off|corner CORNER]\n"
+    "                       a to-do list on the camera. With no argument,\n"
+    "                       lists it. A focus countdown is for the first open\n"
+    "                       task, and asks when it ends whether it's done\n"
     "  snapshot FILE        save what the call sees now, as an image\n"
     "  doctor [--json]      check everything Halo needs, and say how to fix it\n"
+    "  watch                a line of JSON whenever the camera changes, for bars\n"
+    "  setup [--device]     start Halo at login and put it on the Omarchy bar;\n"
+    "                       --device also adds a /dev/video camera for apps\n"
+    "                       like OBS (needs sudo). Call apps don't need it\n"
     "  engine [--safe]      run the engine (what halo.service runs)\n"
     "  --help, --version\n";
 
@@ -195,6 +213,79 @@ int runStatus(const QStringList &args) {
 }
 
 int runSet(const QString &key, const QString &value);
+
+// The to-do list: shown on the camera, ticked off from here or the bar.
+int runTodo(const QStringList &args) {
+    const QString what = args.value(0).toLower();
+    if (what.isEmpty() || what == QLatin1String("list")) {
+        const QJsonObject reply = ControlClient::request({{"cmd", "get"}});
+        if (!reply.value("ok").toBool()) {
+            err(reply.value("error").toString() + ". Start it with: systemctl --user start halo");
+            return 1;
+        }
+        const Settings s = Settings::fromJson(reply.value("settings").toObject());
+        if (s.todos.isEmpty()) {
+            out(QStringLiteral("nothing to do; add a task with: halo todo add \"...\""));
+            return 0;
+        }
+        const int current = s.currentTodo(QDateTime::currentMSecsSinceEpoch());
+        for (int i = 0; i < s.todos.size(); ++i)
+            out(QStringLiteral("%1 %2. %3").arg(s.todos[i].done ? QStringLiteral("[x]") : i == current ? QStringLiteral("[>]") : QStringLiteral("[ ]"))
+                    .arg(i + 1).arg(s.todos[i].text));
+        if (!s.todoShow)
+            out(QStringLiteral("(hidden from the camera; show it with: halo todo show on)"));
+        return 0;
+    }
+    if (what == QLatin1String("add") && args.size() >= 2)
+        return runSet(QStringLiteral("todoAdd"), args.mid(1).join(' '));
+    static const QHash<QString, QString> numbered{{"done", "todoDone"}, {"undo", "todoUndo"}, {"toggle", "todoToggle"},
+                                                  {"remove", "todoRemove"}, {"rm", "todoRemove"}, {"top", "todoTop"}};
+    if (numbered.contains(what) && args.size() == 2)
+        return runSet(numbered.value(what), args[1]);
+    if (what == QLatin1String("clear") && args.size() <= 2)
+        return runSet(QStringLiteral("todoClear"), args.value(1, QStringLiteral("done")));
+    if (what == QLatin1String("show") && args.size() == 2)
+        return runSet(QStringLiteral("todo"), args[1]);
+    if (what == QLatin1String("corner") && args.size() == 2)
+        return runSet(QStringLiteral("todoCorner"), args[1]);
+    err(QStringLiteral("usage: halo todo [add TEXT | done N | undo N | remove N | top N | clear [done|all] | show on|off | corner CORNER]"));
+    return 2;
+}
+
+// Prints a line of JSON for the bar whenever what it shows changes, and
+// stays connected across engine restarts. The engine pushes changes at most
+// every 100 ms; lines that repeat the last one are left out, so an idle
+// camera prints nothing.
+int runWatch() {
+    ControlClient client;
+    QByteArray last;
+    const auto print = [&last](const QJsonObject &reply) {
+        const QByteArray line = QJsonDocument(cli::barSummary(reply, QDateTime::currentMSecsSinceEpoch()))
+                                    .toJson(QJsonDocument::Compact);
+        if (line == last)
+            return;
+        last = line;
+        std::fwrite(line.constData(), 1, size_t(line.size()), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    };
+    QObject::connect(&client, &ControlClient::message, qApp, print);
+    QObject::connect(&client, &ControlClient::connectedChanged, qApp, [&] {
+        if (client.connected())
+            client.send({{"cmd", "subscribe"}});
+        else
+            print({});
+    });
+    if (client.connected())
+        client.send({{"cmd", "subscribe"}});
+    else
+        print({});
+    // Leave with the bar: when it goes, so does this, and a write to a
+    // pipe nobody reads ends it too.
+    ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+    std::signal(SIGPIPE, SIG_DFL);
+    return QCoreApplication::exec();
+}
 
 int runBackground(const QStringList &args) {
     const QString what = args.value(0).toLower();
@@ -305,6 +396,8 @@ int runSnapshot(const QString &file) {
     return 0;
 }
 
+int runDoctor(const QStringList &args);
+
 QStringList modprobeFiles() {
     QStringList found;
     for (const QString &dir : {QStringLiteral("/etc/modprobe.d"), QStringLiteral("/usr/lib/modprobe.d")}) {
@@ -362,6 +455,163 @@ int runDoctor(const QStringList &args) {
     }
     return allOk ? 0 : 1;
 }
+
+// Runs a command with the terminal, so sudo can ask for the password, and
+// shows it first: setup never does anything as root the user didn't see.
+int runShown(const QString &program, const QStringList &arguments) {
+    out(QStringLiteral("$ %1 %2").arg(program, arguments.join(' ')));
+    std::fflush(stdout);
+    QProcess process;
+    process.setProcessChannelMode(QProcess::ForwardedChannels);
+    process.setInputChannelMode(QProcess::ForwardedInputChannel);
+    process.start(program, arguments);
+    if (!process.waitForFinished(-1) || process.exitStatus() != QProcess::NormalExit)
+        return 1;
+    return process.exitCode();
+}
+
+// Quiet, for the steps that only tell whether something is there.
+int runQuiet(const QString &program, const QStringList &arguments) {
+    QProcess process;
+    process.start(program, arguments);
+    if (!process.waitForFinished(30000) || process.exitStatus() != QProcess::NormalExit)
+        return 1;
+    return process.exitCode();
+}
+
+QString pluginSource() {
+    const QString installed = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+                                                     QStringLiteral("halo/omarchy-plugin"), QStandardPaths::LocateDirectory);
+    if (!installed.isEmpty())
+        return installed;
+    // Run from the build directory, before installing.
+    const QString beside = QCoreApplication::applicationDirPath() + QStringLiteral("/../share/omarchy-plugin");
+    return QFileInfo::exists(beside + QStringLiteral("/manifest.json")) ? QDir(beside).absolutePath() : QString();
+}
+
+bool copyFolder(const QString &from, const QString &to) {
+    if (!QDir().mkpath(to))
+        return false;
+    for (const QFileInfo &entry : QDir(from).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString target = to + '/' + entry.fileName();
+        if (entry.isDir()) {
+            if (!copyFolder(entry.absoluteFilePath(), target))
+                return false;
+            continue;
+        }
+        QFile::remove(target);
+        if (!QFile::copy(entry.absoluteFilePath(), target))
+            return false;
+    }
+    return true;
+}
+
+// The /dev/video camera, for apps that open devices themselves (OBS).
+// Call apps use the PipeWire camera and never need it.
+int setupDevice(const Settings &settings) {
+    const QString device = QStringLiteral("/dev/video%1").arg(cli::kDeviceNumber);
+    if (runQuiet(QStringLiteral("modinfo"), {QStringLiteral("v4l2loopback")}) != 0) {
+        err(QStringLiteral("the v4l2loopback driver isn't installed. Install it, then run halo setup --device again:\n"
+                           "  sudo pacman -S v4l2loopback-dkms v4l2loopback-utils"));
+        return 1;
+    }
+    // Two files setting the driver's options is what broke the camera
+    // before: only one wins. Halo's is the only one it writes.
+    QStringList others = modprobeFiles();
+    others.removeAll(QString::fromLatin1(cli::kModprobeFile));
+    if (!others.isEmpty()) {
+        err(QStringLiteral("other files set v4l2loopback's options, and only one can win: %1\n"
+                           "Remove them (or the app that wrote them), then run halo setup --device again.")
+                .arg(others.join(", ")));
+        return 1;
+    }
+    const QList<devices::Node> nodes = devices::scan();
+    for (const devices::Node &n : nodes)
+        if (n.path == device && !(devices::isLoopback(n) && n.card == settings.label)) {
+            err(QStringLiteral("%1 is already taken by \"%2\"").arg(device, n.card));
+            return 1;
+        }
+
+    out(QStringLiteral("\nAdding %1, a camera named \"%2\" for apps that open /dev/video themselves. "
+                       "This writes two files in /etc, so sudo asks for your password.").arg(device, settings.label));
+    QTemporaryDir temp;
+    const QString conf = temp.path() + QStringLiteral("/halo.conf");
+    const QString load = temp.path() + QStringLiteral("/halo-load.conf");
+    QFile confFile(conf), loadFile(load);
+    if (!temp.isValid() || !confFile.open(QIODevice::WriteOnly) || !loadFile.open(QIODevice::WriteOnly)) {
+        err(QStringLiteral("couldn't write a temporary file"));
+        return 1;
+    }
+    confFile.write(cli::modprobeConf(settings.label).toUtf8());
+    loadFile.write("# Written by halo setup --device: load v4l2loopback at boot, for Halo's /dev/video camera.\nv4l2loopback\n");
+    confFile.close();
+    loadFile.close();
+    const QString sudo = QStringLiteral("sudo");
+    if (runShown(sudo, {"install", "-m", "0644", conf, QString::fromLatin1(cli::kModprobeFile)}) != 0
+        || runShown(sudo, {"install", "-m", "0644", load, QString::fromLatin1(cli::kModulesLoadFile)}) != 0) {
+        err(QStringLiteral("couldn't write the files in /etc"));
+        return 1;
+    }
+
+    // Now, without a reboot: load the driver with Halo's options, or, if
+    // another app has it loaded, add Halo's device beside its own.
+    bool exists = false;
+    for (const devices::Node &n : nodes)
+        exists = exists || (n.path == device);
+    if (!exists) {
+        const bool loaded = QFileInfo::exists(QStringLiteral("/sys/module/v4l2loopback"));
+        const int code = loaded ? runShown(sudo, {"v4l2loopback-ctl", "add", "-n", settings.label, "-x", "1", device})
+                                : runShown(sudo, {"modprobe", "v4l2loopback"});
+        if (code != 0) {
+            err(QStringLiteral("couldn't add %1 now; it will be there after a reboot").arg(device));
+            return 1;
+        }
+    }
+    if (runSet(QStringLiteral("output"), device) != 0)
+        return 1;
+    runShown(QStringLiteral("systemctl"), {"--user", "restart", "halo"});
+    return 0;
+}
+
+// Everything Halo needs to work out of the box, as the user: the service,
+// and on Omarchy the bar widget. `--device` also adds the /dev/video
+// camera, which needs sudo.
+int runSetup(const QStringList &args) {
+    for (const QString &a : args)
+        if (a != QLatin1String("--device")) {
+            err(QStringLiteral("usage: halo setup [--device]"));
+            return 2;
+        }
+    int failed = 0;
+    out(QStringLiteral("Starting the camera engine, now and at every login."));
+    failed += runShown(QStringLiteral("systemctl"), {"--user", "daemon-reload"}) != 0;
+    failed += runShown(QStringLiteral("systemctl"), {"--user", "enable", "--now", "halo"}) != 0;
+
+    if (!QStandardPaths::findExecutable(QStringLiteral("omarchy")).isEmpty()) {
+        out(QStringLiteral("\nPutting Halo on the bar."));
+        const QString from = pluginSource();
+        const QString to = QDir::homePath() + QStringLiteral("/.config/omarchy/plugins/") + QString::fromLatin1(cli::kPluginId);
+        if (from.isEmpty() || !copyFolder(from, to)) {
+            err(QStringLiteral("couldn't copy the bar widget to %1").arg(to));
+            ++failed;
+        } else {
+            out(QStringLiteral("copied the bar widget to %1").arg(to));
+            runQuiet(QStringLiteral("omarchy-shell"), {"shell", "reloadPlugins"});
+            failed += runShown(QStringLiteral("omarchy"), {"bar", "put", QString::fromLatin1(cli::kPluginId), "--section", "right"}) != 0;
+        }
+    }
+
+    if (args.contains(QStringLiteral("--device")))
+        failed += setupDevice(Settings::load(Settings::defaultPath())) != 0;
+
+    out(QString());
+    // The engine needs a moment to open its socket after starting.
+    for (int i = 0; i < 20 && !ControlClient::request({{"cmd", "get"}}, 250).value("ok").toBool(); ++i)
+        QThread::msleep(100);
+    const int doctorFailed = runDoctor({});
+    return failed || doctorFailed ? 1 : 0;
+}
+
 
 }  // namespace
 
@@ -433,8 +683,61 @@ int run(const QStringList &args) {
     }
     if (cmd == QLatin1String("doctor"))
         return runDoctor(args.mid(1));
+    if (cmd == QLatin1String("watch"))
+        return runWatch();
+    if (cmd == QLatin1String("todo"))
+        return runTodo(args.mid(1));
+    if (cmd == QLatin1String("setup"))
+        return runSetup(args.mid(1));
     err(QStringLiteral("unknown command %1; see halo --help").arg(cmd));
     return 2;
+}
+
+QString modprobeConf(const QString &label) {
+    QString name = label;
+    name.remove('"');
+    return QStringLiteral("# Written by halo setup --device. Halo's /dev/video camera, for apps that\n"
+                          "# open devices themselves; call apps use its PipeWire camera. Keep this the\n"
+                          "# only file that sets v4l2loopback's options: when two do, only one wins.\n"
+                          "options v4l2loopback devices=1 video_nr=%1 card_label=\"%2\" exclusive_caps=1\n")
+        .arg(kDeviceNumber)
+        .arg(name);
+}
+
+QJsonObject barSummary(const QJsonObject &reply, qint64 nowMs) {
+    if (!reply.value("ok").toBool())
+        return {{"running", false}};
+    const QJsonObject st = reply.value("state").toObject();
+    Settings settings = Settings::fromJson(reply.value("settings").toObject());
+    const qint64 focusEndsAt = settings.focusEndsAt > nowMs ? settings.focusEndsAt : 0;
+    const int currentTodo = settings.currentTodo(nowMs);
+    settings.focusEndsAt = 0;
+    QString statusTitle = status::line(settings, nowMs);
+    if (statusTitle.isEmpty() && status::isAway(settings))
+        statusTitle = status::awayTitle(settings);
+    QJsonArray readers;
+    for (const QJsonValue &v : st.value("readers").toArray())
+        readers.append(v.toString().left(60));
+    const QString screen = st.value("screen").toString();
+    QJsonArray todos;
+    for (const Todo &t : settings.todos)
+        todos.append(QJsonObject{{"text", t.text}, {"done", t.done}});
+    return {
+        {"running", true},
+        {"live", !readers.isEmpty()},
+        {"readers", readers},
+        {"level", st.value("level").toString()},
+        {"camera", st.value("camera").toString()},
+        {"effect", Settings::effectName(settings.effect)},
+        {"status", settings.status},
+        {"statusTitle", statusTitle.left(80)},
+        {"focusEndsAt", double(focusEndsAt)},
+        {"screen", screen == QLatin1String("off") ? QString() : settings.layout},
+        {"safeMode", st.value("safeMode").toBool()},
+        {"todos", todos},
+        {"todoShow", settings.todoShow},
+        {"currentTodo", currentTodo},
+    };
 }
 
 QList<Check> doctor(const DoctorInput &in) {
@@ -451,8 +754,8 @@ QList<Check> doctor(const DoctorInput &in) {
     device.detail = device.ok ? QStringLiteral("\"%1\" exists, for apps that open /dev/video themselves").arg(in.label)
                   : !in.moduleLoaded ? QStringLiteral("v4l2loopback isn't loaded; only apps that open /dev/video themselves need it")
                                      : QStringLiteral("no device named \"%1\"; only apps that open /dev/video themselves need it").arg(in.label);
-    device.fix = !in.moduleLoaded ? QStringLiteral("sudo pacman -S v4l2loopback-dkms v4l2loopback-utils")
-                                  : QStringLiteral("sudo v4l2loopback-ctl add -n \"%1\" -x 1").arg(in.label);
+    device.fix = !in.moduleLoaded ? QStringLiteral("sudo pacman -S v4l2loopback-dkms v4l2loopback-utils, then halo setup --device")
+                                  : QStringLiteral("halo setup --device");
     checks << device;
     }
 

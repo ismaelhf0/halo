@@ -11,6 +11,10 @@
 #include "loopback.h"
 #include "segmenter.h"
 
+#include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusReply>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -18,6 +22,8 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QUrl>
+
+#include <limits>
 
 #include <opencv2/imgcodecs.hpp>
 
@@ -156,6 +162,10 @@ EngineHost::EngineHost(const Options &options, std::unique_ptr<Engine> engine, Q
         });
     }
 
+    m_focusEnd.setSingleShot(true);
+    connect(&m_focusEnd, &QTimer::timeout, this, &EngineHost::focusEnded);
+    armFocusEnd(m_engine->settings());
+
     m_healthy.setSingleShot(true);
     m_healthy.setInterval(int(CrashGuard::healthyAfterMs));
     connect(&m_healthy, &QTimer::timeout, this, [this] { CrashGuard(m_options.crashFile).markHealthy(); });
@@ -189,9 +199,65 @@ EngineHost::~EngineHost() {
 void EngineHost::apply(const Settings &settings) {
     m_engine->setSettings(settings);
     syncMusic();
+    armFocusEnd(settings);
     if (!settings.save(m_options.settingsPath))
         qWarning() << "couldn't save the settings to" << m_options.settingsPath;
     m_server.broadcast(snapshot());
+}
+
+void EngineHost::armFocusEnd(const Settings &settings) {
+    const qint64 left = settings.focusEndsAt - QDateTime::currentMSecsSinceEpoch();
+    if (left > 0 && !settings.focusTask.isEmpty())
+        m_focusEnd.start(int(std::min<qint64>(left + 200, std::numeric_limits<int>::max())));
+    else
+        m_focusEnd.stop();
+}
+
+void EngineHost::focusEnded() {
+    const Settings settings = m_engine->settings();
+    bool open = false;
+    for (const Todo &t : settings.todos)
+        open = open || (!t.done && t.text == settings.focusTask);
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!open)
+        return;
+    if (!bus.isConnected()) {
+        qWarning().noquote() << "focus over, but there is no session bus to ask on";
+        return;
+    }
+    static bool listening = false;
+    if (!listening)
+        listening = bus.connect(QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("/org/freedesktop/Notifications"),
+                                QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("ActionInvoked"), this,
+                                SLOT(notificationAction(uint, QString)));
+    QDBusMessage notify = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.Notifications"),
+                                                         QStringLiteral("/org/freedesktop/Notifications"),
+                                                         QStringLiteral("org.freedesktop.Notifications"), QStringLiteral("Notify"));
+    notify << QStringLiteral("Halo") << m_focusNote << QStringLiteral("halo")
+           << QCoreApplication::translate("Engine", "Focus time is up")
+           << QCoreApplication::translate("Engine", "Did you finish “%1”?").arg(settings.focusTask)
+           << QStringList{QStringLiteral("done"), QCoreApplication::translate("Engine", "Done"),
+                          QStringLiteral("later"), QCoreApplication::translate("Engine", "Not yet")}
+           << QVariantMap{{QStringLiteral("urgency"), QVariant::fromValue(uchar(1))}} << int(0);
+    const QDBusReply<uint> reply = bus.call(notify, QDBus::Block, 2000);
+    if (reply.isValid()) {
+        m_focusNote = reply.value();
+        m_focusNoteTask = settings.focusTask;
+        qInfo().noquote() << "focus over: asked whether the task is done";
+    } else {
+        qWarning().noquote() << "focus over, but the notification failed:" << reply.error().message();
+    }
+}
+
+void EngineHost::notificationAction(uint id, const QString &action) {
+    if (id == 0 || id != m_focusNote)
+        return;
+    m_focusNote = 0;
+    if (action != QLatin1String("done"))
+        return;
+    Settings settings = m_engine->settings();
+    if (settings.finishTodo(m_focusNoteTask))
+        apply(settings);
 }
 
 void EngineHost::startersMade(const QStringList &paths) {

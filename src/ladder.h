@@ -20,7 +20,8 @@ enum class Level {
 struct Input {
     bool haveFrame = false;     // a camera frame has arrived since it opened
     int64_t frameAgeMs = 0;     // how old the newest camera frame is
-    bool effectOn = false;      // the user chose blur or a picture
+    bool effectOn = false;      // the user chose blur, a picture, or Studio Light
+    bool hidesRoom = true;      // the effect hides the room (blur, a picture)
     bool maskAvailable = false; // the model is loaded and not in safe mode
     int64_t maskAgeMs = -1;     // how old the newest mask is; -1 for none yet
 };

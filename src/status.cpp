@@ -18,6 +18,7 @@ const QList<Preset> &presets() {
         {"shipping", "🚀", QT_TRANSLATE_NOOP("Status", "Shipping"), false},
         {"thinking", "💭", QT_TRANSLATE_NOOP("Status", "Thinking"), false},
         {"meeting", "📅", QT_TRANSLATE_NOOP("Status", "In a meeting"), false},
+        {"call", "📞", QT_TRANSLATE_NOOP("Status", "In a call"), false},
         {"eating", "🍜", QT_TRANSLATE_NOOP("Status", "Eating"), false},
         {"listening", "👂", QT_TRANSLATE_NOOP("Status", "Just listening"), false},
         {"dnd", "🔕", QT_TRANSLATE_NOOP("Status", "Do not disturb"), false},
