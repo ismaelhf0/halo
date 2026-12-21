@@ -594,6 +594,48 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(rig.sink->lastFrame().at<cv::Vec3b>(121, 160)[2] > 150, 2000);
     }
 
+    void stagePutsTheScreenBetweenYouAndTheBackground() {
+        // No effect chosen: the room stays, softened, behind the panel.
+        Settings s;
+        s.effect = Settings::Off;
+        s.autoAway = false;
+        s.layout = "stage";
+        Rig rig = makeRig(s);
+        ScreenFrames screen;
+        rig.engine->setScreen(&screen);
+        screen.setLive(true);
+        screen.put(cv::Mat(240, 320, CV_8UC3, cv::Scalar(255, 0, 0)));
+        rig.engine->start();
+        rig.sink->setReaders({"Discord"});
+        // The model runs for it, effect or not.
+        QTRY_COMPARE_WITH_TIMEOUT(rig.engine->state().level, QStringLiteral("effects"), 2000);
+        auto blue = [](const cv::Vec3b &c) { return c[0] > 200 && c[1] < 60 && c[2] < 60; };
+        // The panel, high on the right: blue beside you, you in front of
+        // it where you stand (the fake model's person is x 105..215).
+        QTRY_VERIFY_WITH_TIMEOUT(blue(rig.sink->lastFrame().at<cv::Vec3b>(60, 250)), 2000);
+        QTest::qWait(600);  // settled
+        const cv::Mat f = rig.sink->lastFrame();
+        QVERIFY2(!blue(f.at<cv::Vec3b>(60, 160)), "the screen is drawn over you");
+        QVERIFY(!blue(f.at<cv::Vec3b>(200, 40)));  // the background, outside the panel
+        QVERIFY(!blue(f.at<cv::Vec3b>(60, 40)));
+
+        // Left, by choice: the panel moves across, and a status in its
+        // corner doesn't move it back.
+        s.stageSide = "left";
+        s.statusCorner = "top-left";
+        s.set("status", "shipping");
+        rig.engine->setSettings(s);
+        QTRY_VERIFY_WITH_TIMEOUT(blue(rig.sink->lastFrame().at<cv::Vec3b>(60, 70)), 2000);
+        QTest::qWait(600);
+        QVERIFY(!blue(rig.sink->lastFrame().at<cv::Vec3b>(60, 250)));
+        QVERIFY(s.set("stageSide", "toggle").isEmpty());
+        QCOMPARE(s.stageSide, QStringLiteral("right"));
+        QVERIFY(!s.set("stageSide", "up").isEmpty());
+
+        QVERIFY(layout::fromName("behind") == layout::Kind::Stage);
+        QCOMPARE(layout::name(layout::Kind::Stage), QStringLiteral("stage"));
+    }
+
     void switchingLayoutsGlidesInsteadOfJumping() {
         Settings s;
         s.effect = Settings::Off;

@@ -84,6 +84,7 @@ QString name(Kind kind) {
     case Kind::Screen: return QStringLiteral("screen");
     case Kind::Bubble: return QStringLiteral("bubble");
     case Kind::Side: return QStringLiteral("side");
+    case Kind::Stage: return QStringLiteral("stage");
     }
     return QStringLiteral("camera");
 }
@@ -98,6 +99,8 @@ Kind fromName(const QString &name, bool *ok) {
         return Kind::Bubble;
     if (n == QLatin1String("side") || n == QLatin1String("side-by-side"))
         return Kind::Side;
+    if (n == QLatin1String("stage") || n == QLatin1String("behind") || n == QLatin1String("presenter"))
+        return Kind::Stage;
     if (ok)
         *ok = n == QLatin1String("camera");
     return Kind::Camera;
@@ -161,6 +164,19 @@ Geometry geometry(Kind kind, overlay::Corner bubbleCorner, int bubblePercent, cv
         g.screenAlpha = 1;
         break;
     }
+    case Kind::Stage: {
+        // You in full, the screen a panel behind you, high up on the
+        // chosen side, so you stand in front of its other edge.
+        const bool left = bubbleCorner == overlay::Corner::TopLeft || bubbleCorner == overlay::Corner::BottomLeft;
+        const float w = size.width * 0.60f;
+        const float h = std::min(w * 9.0f / 16.0f, size.height * 0.70f);
+        const float margin = size.width * 0.05f;
+        g.camera = full;
+        g.screen = cv::Rect2f(left ? margin : size.width - margin - w, size.height * 0.08f, w, h);
+        g.screenAlpha = 1;
+        g.behind = 1;
+        break;
+    }
     case Kind::Screen: {
         // No camera: it shrinks away into the bubble's corner.
         const cv::Rect2f b = bubbleRect(bubbleCorner, bubblePercent, size);
@@ -186,7 +202,77 @@ Geometry mix(const Geometry &a, const Geometry &b, float t) {
     g.cameraAlpha = lerp(a.cameraAlpha, b.cameraAlpha);
     g.screen = rect(a.screen, b.screen);
     g.screenAlpha = lerp(a.screenAlpha, b.screenAlpha);
+    g.behind = lerp(a.behind, b.behind);
     return g;
+}
+
+void drawPanel(cv::Mat &background, const cv::Mat &screen, const cv::Rect2f &area, float alpha, qint64 version) {
+    if (screen.empty() || background.empty() || alpha <= 0.004f)
+        return;
+    const cv::Size frame = background.size();
+    const cv::Rect box = pixels(area, frame);
+    const cv::Size s = fitted(screen.size(), box.size());
+    if (s.width < 8 || s.height < 8)
+        return;
+    // Where the panel is: the screen's own shape, centred in the area.
+    const cv::Rect panel(box.x + (box.width - s.width) / 2, box.y + (box.height - s.height) / 2, s.width, s.height);
+    const int radius = std::max(4, std::min(s.width, s.height) / 28);
+
+    // The shadow: the panel's shape, a little lower, blurred, darkening
+    // what's behind it. Cached while the panel keeps its size.
+    {
+        thread_local cv::Size shadowFor;
+        thread_local cv::Mat shadow;  // CV_8U, 255 darkest
+        const int soft = std::max(4, s.height / 14);
+        const int pad = soft * 3;
+        if (shadowFor != s) {
+            shadow = cv::Mat::zeros(s.height + 2 * pad, s.width + 2 * pad, CV_8U);
+            roundMask(s, radius).copyTo(shadow(cv::Rect(pad, pad, s.width, s.height)));
+            cv::GaussianBlur(shadow, shadow, cv::Size(0, 0), soft);
+            shadowFor = s;
+        }
+        const cv::Point at(panel.x - pad, panel.y - pad + s.height / 25);
+        const cv::Rect where = cv::Rect(at, shadow.size()) & cv::Rect(0, 0, frame.width, frame.height);
+        if (!where.empty()) {
+            cv::Mat keep;
+            shadow(cv::Rect(where.tl() - at, where.size())).convertTo(keep, CV_8U, -0.55 * alpha, 255);
+            cv::Mat keep3;
+            cv::cvtColor(keep, keep3, cv::COLOR_GRAY2BGR);
+            cv::Mat roi = background(where);
+            cv::multiply(roi, keep3, roi, 1.0 / 255);
+        }
+    }
+
+    // Shrunk once per new screen frame, not once per camera frame. Linear
+    // down to half size: area averaging at an odd scale costs fifty times
+    // as much and looks the same on screen text at a call's sharpness.
+    thread_local cv::Mat shown;
+    thread_local qint64 shownVersion = -1;
+    thread_local cv::Size shownSize;
+    if (version < 0 || version != shownVersion || s != shownSize) {
+        const bool far = s.width * 2 < screen.cols;
+        cv::resize(screen, shown, s, 0, 0, far ? cv::INTER_AREA : cv::INTER_LINEAR);
+        shownVersion = version;
+        shownSize = s;
+    }
+    cv::Mat roi = background(panel);
+    const cv::Mat &round = roundMask(s, radius);
+    auto blendPatch = [&](const cv::Rect &r) {
+        cv::Mat front, back;
+        round(r).convertTo(front, CV_32F, alpha / 255.0);
+        back = 1.0f - front;
+        cv::Mat dst = roi(r);
+        cv::blendLinear(shown(r), dst, front, back, dst);
+    };
+    if (alpha < 0.996f) {
+        blendPatch(cv::Rect(0, 0, s.width, s.height));
+        return;
+    }
+    // Solid: a plain copy, then only the four rounded corners blended.
+    const int r = std::min({radius, s.width / 2, s.height / 2});
+    shown.copyTo(roi, round);
+    for (const cv::Point c : {cv::Point(0, 0), cv::Point(s.width - r, 0), cv::Point(0, s.height - r), cv::Point(s.width - r, s.height - r)})
+        blendPatch(cv::Rect(c, cv::Size(r, r)));
 }
 
 void draw(const Geometry &g, const cv::Mat &screen, const cv::Mat &camera, cv::Size size, cv::Mat &out) {

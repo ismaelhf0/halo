@@ -20,7 +20,10 @@
 #include <QThread>
 
 #include <csignal>
+#include <chrono>
+#include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -52,10 +55,11 @@ const char *usage =
     "                         musicCard row|column\n"
     "                         musicSize small|medium|large|50-200\n"
     "                         musicPause on|off\n"
-    "                         layout camera|screen|bubble|side\n"
+    "                         layout camera|screen|bubble|side|stage\n"
     "                         bubbleSize small|medium|large|22-40\n"
     "                         bubbleCorner top-left|top-right|bottom-left|bottom-right\n"
     "                         pointer on|off\n"
+    "                         stageSide left|right|toggle\n"
     "                         preset natural|warm|cool|studio|lowlight|vivid\n"
     "                         brightness|contrast|saturation|warmth -100-100\n"
     "                         sharpness|shadows|denoise 0-100\n"
@@ -78,7 +82,9 @@ const char *usage =
     "                       With no argument, lists them\n"
     "  screen [LAYOUT|pick|off]\n"
     "                       share your screen in the camera: bubble (you in a\n"
-    "                       corner, the default), side, or screen (no camera);\n"
+    "                       corner, the default), side, stage (the screen\n"
+    "                       behind you, in front of the background), or\n"
+    "                       screen (no camera);\n"
     "                       pick asks which monitor or window again\n"
     "  snapshot FILE        save what the call sees now, as an image\n"
     "  doctor [--json]      check everything Halo needs, and say how to fix it\n"
@@ -118,7 +124,19 @@ int runEngine(const QStringList &args) {
         std::signal(SIGTERM, onSignal);
         std::signal(SIGINT, onSignal);
         auto *notifier = new QSocketNotifier(signalPipe[0], QSocketNotifier::Read, &host);
-        QObject::connect(notifier, &QSocketNotifier::activated, qApp, &QCoreApplication::quit);
+        QObject::connect(notifier, &QSocketNotifier::activated, qApp, [] {
+            qInfo().noquote() << "stopping";
+            // systemd kills an engine that takes over 2 s to stop, and marks
+            // it failed. Should closing ever hang (a camera driver, a stuck
+            // reader), leave by ourselves first: the kernel closes the
+            // camera and PipeWire drops the virtual one either way.
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                std::fputs("halo: still stopping after 1.5 s, leaving now\n", stderr);
+                std::_Exit(0);
+            }).detach();
+            QCoreApplication::quit();
+        });
     }
     qInfo().noquote() << "Halo engine" << HALO_VERSION << "running";
     return QCoreApplication::exec();
@@ -401,7 +419,7 @@ int run(const QStringList &args) {
         return runBackground(args.mid(1));
     if (cmd == QLatin1String("screen")) {
         if (args.size() > 2) {
-            err(QStringLiteral("usage: halo screen [bubble|side|screen|pick|off]"));
+            err(QStringLiteral("usage: halo screen [bubble|side|stage|screen|pick|off]"));
             return 2;
         }
         return runScreen(args.mid(1));

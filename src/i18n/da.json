@@ -176,5 +176,12 @@
   "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.": "Viser hvad Spotify eller en anden musikapp spiller: et kort med coveret, eller som din status når du ikke har nogen.",
   "Layout": "Layout",
   "Row": "Række",
-  "Column": "Kolonne"
+  "Column": "Kolonne",
+  "Screen behind you": "Skærm bag dig",
+  "Behind me": "Bag mig",
+  "← Left": "← Venstre",
+  "Right →": "Højre →",
+  "Screen on your left": "Skærm til venstre",
+  "Screen on your right": "Skærm til højre",
+  "Screen": "Skærm"
 }

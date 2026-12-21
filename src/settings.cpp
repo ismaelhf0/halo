@@ -95,6 +95,7 @@ QJsonObject Settings::toJson() const {
         {"layout", layout},
         {"bubbleSize", bubbleSize},
         {"bubbleCorner", bubbleCorner},
+        {"stageSide", stageSide},
         {"pointer", pointer},
         {"screenToken", screenToken},
         {"brightness", brightness},
@@ -166,6 +167,8 @@ Settings Settings::fromJson(const QJsonObject &json) {
     overlay::cornerFromName(json.value("bubbleCorner").toString(), &ok);
     if (ok)
         s.bubbleCorner = overlay::cornerName(overlay::cornerFromName(json.value("bubbleCorner").toString()));
+    if (json.value("stageSide").toString() == QLatin1String("left"))
+        s.stageSide = QStringLiteral("left");
     s.pointer = json.value("pointer").toBool(s.pointer);
     s.screenToken = json.value("screenToken").toString().left(200);
     s.brightness = std::clamp(json.value("brightness").toInt(0), -100, 100);
@@ -426,7 +429,7 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
         bool ok = false;
         const layout::Kind kind = layout::fromName(v, &ok);
         if (!ok)
-            return QStringLiteral("layout takes camera, screen, bubble or side");
+            return QStringLiteral("layout takes camera, screen, bubble, side or stage");
         layout = layout::name(kind);
         return {};
     }
@@ -439,6 +442,16 @@ QString Settings::set(const QString &key, const QString &value, qint64 nowMs) {
                 return QStringLiteral("bubbleSize takes small, medium, large or %1 to %2 (percent)").arg(int(layout::Small)).arg(int(layout::Large));
         }
         bubbleSize = size;
+        return {};
+    }
+    if (key == QLatin1String("stageSide")) {
+        const QString l = v.toLower();
+        if (l == QLatin1String("toggle"))
+            stageSide = stageSide == QLatin1String("left") ? QStringLiteral("right") : QStringLiteral("left");
+        else if (l == QLatin1String("left") || l == QLatin1String("right"))
+            stageSide = l;
+        else
+            return QStringLiteral("stageSide takes left, right or toggle");
         return {};
     }
     if (key == QLatin1String("bubbleCorner")) {

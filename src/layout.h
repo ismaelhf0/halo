@@ -20,6 +20,7 @@ enum class Kind {
     Screen,  // the screen alone; the camera stays off
     Bubble,  // the screen, with you in a round bubble in a corner
     Side,    // the screen beside a column of you
+    Stage,   // the screen as a panel between you and the background
 };
 
 QString name(Kind kind);
@@ -42,15 +43,26 @@ struct Geometry {
     float cameraAlpha = 1;
     cv::Rect2f screen;      // the area the screen is fitted into
     float screenAlpha = 0;
+    // 1: the screen sits behind you, drawn into the background (Stage);
+    // 0: over the camera, as every other layout.
+    float behind = 0;
 
     bool operator==(const Geometry &) const = default;
 };
 
+// For Stage, `bubbleCorner`'s side (left or right) is the panel's.
 Geometry geometry(Kind kind, overlay::Corner bubbleCorner, int bubblePercent, cv::Size size);
 // `t` from 0 (a) to 1 (b).
 Geometry mix(const Geometry &a, const Geometry &b, float t);
 // Slow at both ends, for motion that reads as smooth: 0..1 to 0..1.
 float ease(float t);
+
+// The screen as a floating panel on `background`, in place: fitted into
+// `area`, with rounded corners and a soft shadow under it, at `alpha`.
+// Stage draws it before you are composited over the background. `version`
+// names the screen frame (its sequence number), so an unchanged one isn't
+// scaled again; -1 for always.
+void drawPanel(cv::Mat &background, const cv::Mat &screen, const cv::Rect2f &area, float alpha, qint64 version = -1);
 
 // Draws `g` into `out` (resized to `size`). An empty `screen` or `camera`
 // is left out.

@@ -556,7 +556,9 @@ void Engine::outputLoop() {
             std::lock_guard lock(m_lock);
             maskBroken = m_maskBroken;
         }
-        const bool effectOn = settings.effect != Settings::Off;
+        // The screen behind you needs to know where you are, effect or not.
+        const bool stageOn = screenLive && kind == layout::Kind::Stage;
+        const bool effectOn = settings.effect != Settings::Off || stageOn;
         // With the effect off the model still runs, slowly, to notice you
         // leaving, when the away card is on.
         const bool maskOn = cameraNeeded && maskUsable && !maskBroken && (effectOn || settings.autoAway);
@@ -591,7 +593,9 @@ void Engine::outputLoop() {
             lastLevel = ladder::Level::Card;
             composedCardKey = cardKey;
             updateState([](EngineState &s) { s.level = QStringLiteral("standby"); s.fps = 0; });
-            sink.waitForReaders(m_timing.standbyMs);
+            // In short waits, so stop() never waits a whole one out.
+            for (auto until = Clock::now() + std::chrono::milliseconds(m_timing.standbyMs); m_running && Clock::now() < until;)
+                sink.waitForReaders(100);
             next = Clock::now();
             continue;
         }
@@ -797,6 +801,9 @@ void Engine::outputLoop() {
                      : corner == overlay::Corner::TopRight   ? overlay::Corner::TopLeft
                      : corner == overlay::Corner::BottomLeft ? overlay::Corner::BottomRight
                                                              : overlay::Corner::BottomLeft;
+        // The stage's panel keeps the side chosen for it.
+        if (shownKind == layout::Kind::Stage)
+            corner = settings.stageSide == QLatin1String("left") ? overlay::Corner::TopLeft : overlay::Corner::TopRight;
         const layout::Geometry target = layout::geometry(shownKind, corner, settings.bubbleSize, m_size);
         auto geomNow = [&] { return layout::mix(geomFrom, geomTo, layout::ease(progress(geomAt, now, kMoveMs))); };
         if (!geomSet) {
@@ -813,7 +820,11 @@ void Engine::outputLoop() {
             lastScreen = screenFrame;
         else if (!moving)
             lastScreen.release();
-        const bool useLayout = moving || shownKind != layout::Kind::Camera;
+        // Stage composes the screen into the background, then you over it:
+        // no layout pass after. The switch is made halfway through a glide.
+        const bool stagePath = geom.behind >= 0.5f;
+        const cv::Mat &stageScreen = screenShown ? screenFrame : lastScreen;
+        const bool useLayout = (moving || shownKind != layout::Kind::Camera) && !stagePath;
         const bool animating = moving || tagMoving || awayMoving || cardMoving;
 
         // Compose only when something changed; otherwise the last frame goes
@@ -840,16 +851,33 @@ void Engine::outputLoop() {
                 } else switch (level) {
                 case ladder::Level::Effects: {
                     const bool usePicture = settings.effect == Settings::Picture && !picture.empty();
-                    mask = effects::shapeMask(probability, m_size, usePicture, 0.5f, frame, settings.edgeTightness / 100.0f);
-                    if (usePicture)
+                    const bool stageHere = stagePath && !stageScreen.empty();
+                    mask = effects::shapeMask(probability, m_size, usePicture || stageHere, 0.5f, frame, settings.edgeTightness / 100.0f);
+                    // Last frame's `background` may be `picture` itself:
+                    // let go of it, so nothing below draws into the picture.
+                    if (background.data == picture.data)
+                        background.release();
+                    if (usePicture && stageHere)
+                        // A little softer than you and the screen: it reads as further away.
+                        effects::blurBackground(picture, 10, background);
+                    else if (usePicture)
                         background = picture;
-                    else
+                    else if (settings.effect == Settings::Blur)
                         effects::blurBackground(frame, settings.blur, background);
+                    else
+                        // Stage with no effect: the room, softened a little.
+                        effects::blurBackground(frame, 10, background);
                     if (settings.dimBackground > 0) {
                         // A copy for a picture: `picture` is reused every frame.
                         cv::Mat dimmed;
                         background.convertTo(dimmed, -1, 1.0 - settings.dimBackground * 0.0065, 0);
                         background = dimmed;
+                    }
+                    if (stageHere) {
+                        // Never draw on `picture`: it's reused every frame.
+                        if (background.data == picture.data)
+                            background = picture.clone();
+                        layout::drawPanel(background, stageScreen, geom.screen, geom.screenAlpha, screenShown ? screenSeq : -1);
                     }
                     effects::composite(frame, background, mask, cam);
                     effects::lightWrap(cam, background, mask, usePicture ? 0.3f : 0.2f);
@@ -870,6 +898,9 @@ void Engine::outputLoop() {
             }
             if (useLayout)
                 layout::draw(geom, screenShown ? screenFrame : lastScreen, cameraShown ? cameraOut : cv::Mat(), m_size, out);
+            else if (stagePath && level != ladder::Level::Effects && !fullyAway)
+                // No mask to put you in front: the panel goes over you.
+                layout::drawPanel(out, stageScreen, geom.screen, geom.screenAlpha, screenShown ? screenSeq : -1);
 
             if (level != ladder::Level::Card || screenShown || moving) {
                 // The room and you both blurred and dimmed, the card's words

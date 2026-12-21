@@ -6,7 +6,7 @@ A virtual camera for Linux. Halo takes your webcam, blurs or replaces what's beh
 
 - **Background blur or replacement**: six background slots, for pictures or video loops (mp4, webm, mov, mkv, gif). Add your own by dropping a file on a slot. A starter set is generated on first run.
 - **A clean cutout**: a fast person-segmentation model runs on every frame. Each mask is drawn on the frame it was found in. Edges are snapped to the picture with a guided filter and steadied only where nothing moved, so they neither flicker nor trail behind you.
-- **Screen sharing in the camera**: show your screen with you in a round bubble, side by side, or the screen alone. You pick the monitor or window once through the desktop portal. If the share stops, Halo falls back to the camera.
+- **Screen sharing in the camera**: show your screen with you in a round bubble, side by side, behind you as a floating panel between you and your background (for depth, like a presenter), or the screen alone. You pick the monitor or window once through the desktop portal. If the share stops, Halo falls back to the camera.
 - **Status on the camera**: tags such as "be right back", "deep work" or your own words, a focus countdown, and an away card when you leave your desk.
 - **Now playing**: what Spotify (the app or the web app) or another music app is playing, as a card with the cover, the song, the artist and a progress bar, beside your status; or as your status tag when you have none. It can also pause the music while a call watches the camera, and play it again after.
 - **Camera tuning**: brightness, contrast, colour, warmth, shadows, sharpness and noise reduction, with presets (natural, warm, cool, studio, low light, vivid) and auto light.
@@ -40,7 +40,8 @@ halo status                 # what the camera is doing
 halo set effect blur        # off | blur | picture | toggle
 halo background 3           # use background slot 3
 halo background add 4 ~/Videos/loop.mp4
-halo screen bubble          # bubble | side | screen | pick | off
+halo screen stage           # bubble | side | stage | screen | pick | off
+halo set stageSide left     # the panel's side in stage: left | right
 halo say brb                # or: halo say "back at 3"
 halo focus 25               # a 25-minute focus countdown
 halo set preset studio

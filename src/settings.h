@@ -58,6 +58,9 @@ struct Settings {
     int bubbleSize = 30;  // the bubble's diameter, in percent of the height
     QString bubbleCorner = QStringLiteral("bottom-right");
     bool pointer = true;  // the mouse pointer shows on the shared screen
+    // Which side the screen's panel takes in "stage": "left" or "right".
+    // Chosen, never moved by itself.
+    QString stageSide = QStringLiteral("right");
     // The portal's memory of the last pick, so sharing again doesn't ask.
     QString screenToken;
 
@@ -108,7 +111,8 @@ struct Settings {
     // next or previous; "brightness", "contrast", "saturation", "warmth",
     // "sharpness", "shadows", "flicker", "denoise", "autoLight",
     // "edgeTightness", "steadiness", "dimBackground", "preset", "music",
-    // "musicCorner", "musicCard", "musicSize", "musicPause", and
+    // "musicCorner", "musicCard", "musicSize", "musicPause", "stageSide",
+    // and
     // "tuning" reset). Returns an error
     // sentence, or an empty string when it was applied. `nowMs` is the wall
     // clock, for "focus".

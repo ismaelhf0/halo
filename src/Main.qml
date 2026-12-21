@@ -105,6 +105,7 @@ ApplicationWindow {
         notify(name === "camera" ? qsTr("Camera only")
              : name === "bubble" ? qsTr("Screen with you in a bubble")
              : name === "side" ? qsTr("Screen beside you")
+             : name === "stage" ? qsTr("Screen behind you")
              : qsTr("Screen only, camera off"))
     }
     function clock(ms) {
@@ -840,6 +841,7 @@ ApplicationWindow {
                                     { id: "camera", label: qsTr("Camera only") },
                                     { id: "bubble", label: qsTr("Screen + me") },
                                     { id: "side", label: qsTr("Side by side") },
+                                    { id: "stage", label: qsTr("Behind me") },
                                     { id: "screen", label: qsTr("Screen only") }
                                 ]
                                 delegate: Chip {
@@ -869,6 +871,33 @@ ApplicationWindow {
                             color: win.st.screen === "failed" ? (theme.colors.red || "#e06c75") : win.muted
                             wrapMode: Text.Wrap
                             font.pixelSize: 12
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 20
+                            Layout.rightMargin: 20
+                            spacing: 8
+                            visible: win.s.layout === "stage"
+                            Label { text: qsTr("Screen"); Layout.preferredWidth: 60 }
+                            Repeater {
+                                model: [
+                                    { id: "left", label: qsTr("← Left") },
+                                    { id: "right", label: qsTr("Right →") }
+                                ]
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "stageSide_" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: modelData.label
+                                    on: (win.s.stageSide || "right") === modelData.id
+                                    onClicked: {
+                                        backend.set("stageSide", modelData.id)
+                                        win.notify(modelData.id === "left" ? qsTr("Screen on your left") : qsTr("Screen on your right"))
+                                    }
+                                }
+                            }
                         }
 
                         RowLayout {

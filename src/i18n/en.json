@@ -176,5 +176,12 @@
   "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.": "Shows what Spotify or another music app plays: a card with the cover, or as your status when you have none.",
   "Layout": "Layout",
   "Row": "Row",
-  "Column": "Column"
+  "Column": "Column",
+  "Screen behind you": "Screen behind you",
+  "Behind me": "Behind me",
+  "← Left": "← Left",
+  "Right →": "Right →",
+  "Screen on your left": "Screen on your left",
+  "Screen on your right": "Screen on your right",
+  "Screen": "Screen"
 }

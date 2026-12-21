@@ -1,5 +1,7 @@
 #include "enginehost.h"
 
+#include <QElapsedTimer>
+
 #include "backdrop.h"
 #include "pwcamera.h"
 #include "tee.h"
@@ -164,11 +166,24 @@ EngineHost::~EngineHost() {
     // gone; a "client gone" then must not reach this half-destroyed object.
     disconnect(&m_server, nullptr, this, nullptr);
     disconnect(&m_portal, nullptr, this, nullptr);
-    if (m_starters.joinable())
-        m_starters.join();
-    m_screenFeed.reset();
-    m_portal.stop();
-    m_engine->stop();
+    // Each step timed: systemd allows the engine little time to stop, and
+    // the journal then says which part was slow.
+    QElapsedTimer clock;
+    clock.start();
+    QStringList took;
+    auto step = [&](const char *name, auto &&run) {
+        const qint64 at = clock.elapsed();
+        run();
+        took << QStringLiteral("%1 %2 ms").arg(QLatin1String(name)).arg(clock.elapsed() - at);
+    };
+    step("starters", [&] {
+        if (m_starters.joinable())
+            m_starters.join();
+    });
+    step("screen", [&] { m_screenFeed.reset(); });
+    step("portal", [&] { m_portal.stop(); });
+    step("engine", [&] { m_engine->stop(); });
+    qInfo().noquote() << "stopped in" << clock.elapsed() << "ms:" << took.join(QStringLiteral(", "));
 }
 
 void EngineHost::apply(const Settings &settings) {
